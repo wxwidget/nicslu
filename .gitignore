@@ -1,0 +1,15 @@
+# Build outputs
+hyperlu/build/
+hyperlu/benchmarks/bench_hyperlu
+hyperlu/benchmarks/bench_suitesparse
+hyperlu/benchmarks/data/
+*.o
+*.a
+*.so
+*.tar.gz
+*.mtx
+
+# Editor / OS
+.DS_Store
+__pycache__/
+*.pyc
