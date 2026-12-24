@@ -2133,7 +2133,7 @@ int nics_mf_solve_complex(NicsLUContext *ctx, const _double_t *b, _double_t *x, 
         }
     }
     else if (ctx->threads_created && ctx->pool_size > 1 &&
-             p->n_subtrees >= 2 && p->total_flops >= 1.5e7 &&
+             p->n_subtrees >= 2 && (ctx->nnz_l + ctx->nnz_u) >= 800000ULL &&
              (ctx->active_threads > 1 || ctx->cfg[13] == 0.0))
     {
         int use_t = (ctx->active_threads > 1) ? ctx->active_threads : ctx->pool_size;

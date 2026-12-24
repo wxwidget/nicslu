@@ -684,10 +684,7 @@ static int rmfe_build_sym_u(
         size_t l_off = (ctx->nnz_l > n) ? (ctx->nnz_l - n) : 0;
         size_t u_off = (ctx->nnz_u > n) ? (ctx->nnz_u - n) : 0;
         size_t max_off = (l_off > u_off) ? l_off : u_off;
-        double asym_fl = ctx->stat[3];
-        double dens = (max_off + n > 0) ? (asym_fl / (double)(max_off + n)) : 0.0;
-        size_t max_tot = (dens >= 150.0) ? (max_off * 2U + max_off / 2U) : (max_off + max_off / 2U);
-        if (max_off > 0 && tot_u > max_tot)
+        if (max_off > 0 && tot_u > max_off + max_off / 2U)
         {
             free(lo_ap); free(lo_ai); free(par); free(mark); free(ucnt); free(sym_ap);
             return -1; /* excessive asymmetric fill expansion -> stay with asymmetric CSR */
@@ -700,11 +697,6 @@ static int rmfe_build_sym_u(
         double c = (double)ucnt[k];
         fl += 2.0 * c * c;
         sym_ap[k + 1] = sym_ap[k] + (ucnt[k] + 1U); /* include diagonal k first */
-    }
-    if (ctx->stat[3] > 0.0 && fl > ctx->stat[3] * 3.0)
-    {
-        free(lo_ap); free(lo_ai); free(par); free(mark); free(ucnt); free(sym_ap);
-        return -1;
     }
     sym_ai = (_uint_t *)malloc((sym_ap[n] ? sym_ap[n] : 1) * sizeof(_uint_t));
     if (!sym_ai)
@@ -1807,6 +1799,32 @@ static void rmfe_solve_front_fwd(
     _uint_t bs = sn->bs, m = sn->m, s0 = sn->s0, r, c, i;
     const double *L = sn->l_data;
 
+    if (bs == 1U)
+    {
+        double ys = y[s0];
+        if (m > 0U && ys != 0.0)
+        {
+            const _uint_t * __restrict cols = sn->cols;
+            const _uint_t l_ld = sn->l_ld;
+            if (!sp_acc)
+            {
+                for (i = 0; i < m; ++i)
+                    y[cols[i]] -= L[(size_t)(1U + i) * l_ld] * ys;
+            }
+            else
+            {
+                for (i = 0; i < m; ++i)
+                {
+                    _uint_t row = cols[i];
+                    double val = L[(size_t)(1U + i) * l_ld] * ys;
+                    if (sp_map[row] >= 0) sp_acc[sp_map[row]] += val;
+                    else y[row] -= val;
+                }
+            }
+        }
+        return;
+    }
+
     for (r = 1; r < bs; ++r)
     {
         const double *lr = L + (size_t)r * sn->l_ld;
@@ -1818,25 +1836,50 @@ static void rmfe_solve_front_fwd(
     if (m > 0)
     {
         const _uint_t * __restrict cols = sn->cols;
-        for (i = 0; i < m; ++i)
+        const _uint_t l_ld = sn->l_ld;
+        if (!sp_acc)
         {
-            const double *lr = L + (size_t)(bs + i) * sn->l_ld;
-            double sum = 0.0;
-            c = 0;
-#if defined(__AVX2__) && defined(__FMA__)
-            if (bs >= 4)
+            for (i = 0; i < m; ++i)
             {
-                __m256d acc = _mm256_setzero_pd();
-                for (; c + 3 < bs; c += 4)
-                    acc = _mm256_fmadd_pd(_mm256_loadu_pd(lr + c), _mm256_loadu_pd(y + s0 + c), acc);
-                double t[4]; _mm256_storeu_pd(t, acc);
-                sum = (t[0] + t[1]) + (t[2] + t[3]);
-            }
+                const double *lr = L + (size_t)(bs + i) * l_ld;
+                double sum = 0.0;
+                c = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+                if (bs >= 4)
+                {
+                    __m256d acc = _mm256_setzero_pd();
+                    for (; c + 3 < bs; c += 4)
+                        acc = _mm256_fmadd_pd(_mm256_loadu_pd(lr + c), _mm256_loadu_pd(y + s0 + c), acc);
+                    double t[4]; _mm256_storeu_pd(t, acc);
+                    sum = (t[0] + t[1]) + (t[2] + t[3]);
+                }
 #endif
-            for (; c < bs; ++c) sum += lr[c] * y[s0 + c];
-            _uint_t row = cols[i];
-            if (sp_acc && sp_map[row] >= 0) sp_acc[sp_map[row]] += sum;
-            else y[row] -= sum;
+                for (; c < bs; ++c) sum += lr[c] * y[s0 + c];
+                y[cols[i]] -= sum;
+            }
+        }
+        else
+        {
+            for (i = 0; i < m; ++i)
+            {
+                const double *lr = L + (size_t)(bs + i) * l_ld;
+                double sum = 0.0;
+                c = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+                if (bs >= 4)
+                {
+                    __m256d acc = _mm256_setzero_pd();
+                    for (; c + 3 < bs; c += 4)
+                        acc = _mm256_fmadd_pd(_mm256_loadu_pd(lr + c), _mm256_loadu_pd(y + s0 + c), acc);
+                    double t[4]; _mm256_storeu_pd(t, acc);
+                    sum = (t[0] + t[1]) + (t[2] + t[3]);
+                }
+#endif
+                for (; c < bs; ++c) sum += lr[c] * y[s0 + c];
+                _uint_t row = cols[i];
+                if (sp_map[row] >= 0) sp_acc[sp_map[row]] += sum;
+                else y[row] -= sum;
+            }
         }
     }
 }
@@ -1847,6 +1890,19 @@ static void rmfe_solve_front_bwd(
 {
     _uint_t bs = sn->bs, m = sn->m, s0 = sn->s0, ru, c, i;
     const double *U = sn->u_data;
+
+    if (bs == 1U)
+    {
+        double sum = 0.0;
+        if (m > 0U)
+        {
+            const _uint_t * __restrict cols = sn->cols;
+            const double *u12 = U + 1U;
+            for (i = 0; i < m; ++i) sum += u12[i] * y[cols[i]];
+        }
+        y[s0] = (y[s0] - sum) * diag_inv[s0];
+        return;
+    }
 
     if (m > 0)
     {
@@ -1978,7 +2034,7 @@ int nics_mf_solve_real_ext(NicsLUContext *ctx, const _double_t *b, _double_t *x,
         }
     }
     else if (ctx->threads_created && ctx->pool_size > 1 &&
-             p->n_subtrees >= 2 && p->total_flops >= 2e7 &&
+             p->n_subtrees >= 2 && (ctx->nnz_l + ctx->nnz_u) >= 1200000ULL &&
              (ctx->active_threads > 1 || ctx->cfg[13] == 0.0))
     {
         int use_t = (ctx->active_threads > 1) ? ctx->active_threads : ctx->pool_size;
