@@ -109,7 +109,8 @@ make eval-blind
 
 ### Verified 5-Way Summary (4-vCPU Xeon @ 2.00 GHz, AVX-512F)
 
-> Speedup = `T(Baseline) / T(HyperLU)` (geometric mean; **> 1.0x means HyperLU is faster**).
+> Speedup = `T(Baseline) / T(HyperLU)` (geometric mean; **> 1.0x means HyperLU is faster**).  
+> Formal definitions of `F1`, `F4`, `R4`, `Sol`, `relres`, and the CSV schema are documented in [`benchmarks/METRICS.md`](benchmarks/METRICS.md).
 
 | Split | Pass (`relres < 1e-8`) | vs **KLU** (`F1 / F4 / Sol`) | vs **UMFPACK** (`F1 / F4 / Sol`) | vs **NICSLU 202110** (`F1 / F4 / Sol`) | vs **CKTSO** (`F1 / F4 / Sol`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |

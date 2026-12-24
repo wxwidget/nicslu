@@ -57,4 +57,4 @@ make -C hyperlu/benchmarks eval-blind
 | **`heldout` (15 矩阵)** | **15/15** (O 12/15, K 11/15) | **5.10x / 7.06x / 1.68x** | **6.88x / 9.83x / 9.30x** | **1.72x / 1.83x / 1.22x** | **1.48x / 0.93x / 1.03x** |
 | **`blind` (15 全新盲测)** | **15/15** (O 13/15, K 11/15) | **3.83x / 4.81x / 1.42x** | **10.15x / 14.28x / 8.57x** | **1.93x / 2.29x / 1.29x** | **1.70x / 1.14x / 1.04x** |
 
-更详细的算法原理图解、编译选项（`nofma` / `int64` / Sanitizers）以及评测脚本使用方法，请阅读 [`hyperlu/README.md`](hyperlu/README.md)。
+更详细的算法原理图解、编译选项（`nofma` / `int64` / Sanitizers）以及评测脚本使用方法，请阅读 [`hyperlu/README.md`](hyperlu/README.md)；全部评测指标（`F1`、`F4`、`R4`、`Sol`、`relres`、几何平均加速比与 CSV Schema）的形式化定义见 [`hyperlu/benchmarks/METRICS.md`](hyperlu/benchmarks/METRICS.md)。
