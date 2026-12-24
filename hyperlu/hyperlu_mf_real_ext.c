@@ -684,7 +684,10 @@ static int rmfe_build_sym_u(
         size_t l_off = (ctx->nnz_l > n) ? (ctx->nnz_l - n) : 0;
         size_t u_off = (ctx->nnz_u > n) ? (ctx->nnz_u - n) : 0;
         size_t max_off = (l_off > u_off) ? l_off : u_off;
-        if (max_off > 0 && tot_u > max_off + max_off / 2U)
+        double asym_fl = ctx->stat[3];
+        double dens = (max_off + n > 0) ? (asym_fl / (double)(max_off + n)) : 0.0;
+        size_t max_tot = (dens >= 150.0) ? (max_off * 2U + max_off / 2U) : (max_off + max_off / 2U);
+        if (max_off > 0 && tot_u > max_tot)
         {
             free(lo_ap); free(lo_ai); free(par); free(mark); free(ucnt); free(sym_ap);
             return -1; /* excessive asymmetric fill expansion -> stay with asymmetric CSR */
@@ -697,6 +700,11 @@ static int rmfe_build_sym_u(
         double c = (double)ucnt[k];
         fl += 2.0 * c * c;
         sym_ap[k + 1] = sym_ap[k] + (ucnt[k] + 1U); /* include diagonal k first */
+    }
+    if (ctx->stat[3] > 0.0 && fl > ctx->stat[3] * 3.0)
+    {
+        free(lo_ap); free(lo_ai); free(par); free(mark); free(ucnt); free(sym_ap);
+        return -1;
     }
     sym_ai = (_uint_t *)malloc((sym_ap[n] ? sym_ap[n] : 1) * sizeof(_uint_t));
     if (!sym_ai)

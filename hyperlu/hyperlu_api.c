@@ -655,7 +655,7 @@ int NicsLU_Analyze(
             };
             NicsOrderCand cands[7];
             int use_nd = 0;
-            if (ord_mode == ORDERING_BEST_PARALLEL && n >= 15000)
+            if (ord_mode == ORDERING_BEST_PARALLEL && n >= 8000)
             {
                 _uint_t max_d = 0, vi;
                 double avg_d = (double)sym_ap[n] / (double)n;
@@ -664,7 +664,7 @@ int NicsLU_Analyze(
                     _uint_t dv = sym_ap[vi + 1] - sym_ap[vi];
                     if (dv > max_d) max_d = dv;
                 }
-                if (max_d <= 64U && avg_d <= 16.0)
+                if (max_d <= 256U && avg_d <= 96.0)
                     use_nd = 1;
             }
             int n_cands, c, best_c = -1;
@@ -933,6 +933,8 @@ static int decide_threads(NicsLUContext *ctx, int req_threads, int is_refac)
         size_t nnz_est = is_refac ? (ctx->nnz_l + ctx->nnz_u) : ctx->nnz;
         double fl_est = ctx->stat[3] * (ctx->is_complex ? 4.0 : 1.0);
         double min_fl = is_refac ? 4.0e6 : 5.0e6;
+        if (ctx->n > 0 && ctx->stat[3] > 0.0 && (ctx->stat[3] / (double)ctx->n) < 300.0)
+            min_fl = 6.0e6;
         if (is_refac && ctx->n < 1500) return 1;
         if (fl_est > 0.0 && fl_est < min_fl) return 1;
         if (fl_est <= 0.0 && nnz_est < 60000) return 1;

@@ -1757,11 +1757,9 @@ int nics_refactorize_real_serial(NicsLUContext *ctx, const _double_t *ax)
     ctx->serial_ws.perturbed_pivots = 0;
     ctx->serial_ws.status = NICS_OK;
 
-    if (!ctx->has_static_scale && ctx->par_do_dyn_scale == 0 &&
-        ctx->par_perturb_eps == 0.0 && !ctx->par_check_piv_stab &&
-        ctx->sn_count <= 8)
+    if (ctx->par_do_dyn_scale == 0 && ctx->par_perturb_eps == 0.0)
     {
-        /* Hoisted ultra-tight scalar left-looking loop (for MNA/circuit/add20 with few supernodes) */
+        /* Hoisted ultra-tight supernode-aware left-looking loop */
         _double_t * __restrict w = ctx->serial_ws.w_real;
         const _uint_t * __restrict l_ap = ctx->lu_l_ap;
         const _uint_t * __restrict l_ai = ctx->lu_l_ai;
@@ -1776,6 +1774,11 @@ int nics_refactorize_real_serial(NicsLUContext *ctx, const _double_t *ax)
         const _uint_t * __restrict b_step = ctx->b_step;
         const size_t  * __restrict b_map = ctx->b_map;
         const _int_t  * __restrict row_to_sn = ctx->row_to_sn;
+        const _double_t * __restrict rscale = ctx->row_scale;
+        const _double_t * __restrict cscale = ctx->col_scale;
+        const _uint_t * __restrict rperm = ctx->row_perm;
+        const int has_scale = ctx->has_static_scale;
+        const int check_stab = ctx->par_check_piv_stab;
         double tot_fl = 0.0;
 
         for (k = 0; k < n; ++k)
@@ -1787,10 +1790,18 @@ int nics_refactorize_real_serial(NicsLUContext *ctx, const _double_t *ax)
 
             if (ls == le && ue == us + 1 && b_ap[k + 1] == b_ap[k] + 1)
             {
-                piv = ax[b_map[b_ap[k]]];
+                _uint_t bp = b_ap[k];
+                piv = ax[b_map[bp]];
+                if (has_scale)
+                {
+                    double rs = rscale ? rscale[rperm[k]] : 1.0;
+                    double cs = cscale ? cscale[b_ai[bp]] : 1.0;
+                    piv = rs * piv * cs;
+                }
+                if (ctx->dyn_rscale) ctx->dyn_rscale[k] = 1.0;
                 if (piv == 0.0 || nics_is_bad_double(piv))
                 {
-                    ctx->stat[18] = (double)ctx->row_perm[k];
+                    ctx->stat[18] = (double)rperm[k];
                     return (piv == 0.0) ? NICS_ERR_NUM_SINGULAR : NICS_ERR_ABNORMAL_VAL;
                 }
                 u_ax[us] = piv;
@@ -1804,15 +1815,30 @@ int nics_refactorize_real_serial(NicsLUContext *ctx, const _double_t *ax)
                 continue;
             }
 
-            if (b_step)
+            if (ctx->dyn_rscale) ctx->dyn_rscale[k] = 1.0;
+            if (!has_scale)
             {
-                for (p = b_ap[k]; p < b_ap[k + 1]; ++p)
-                    w[b_step[p]] = ax[b_map[p]];
+                if (b_step)
+                {
+                    for (p = b_ap[k]; p < b_ap[k + 1]; ++p)
+                        w[b_step[p]] = ax[b_map[p]];
+                }
+                else
+                {
+                    for (p = b_ap[k]; p < b_ap[k + 1]; ++p)
+                        w[col_to_step[b_ai[p]]] = ax[b_map[p]];
+                }
             }
             else
             {
+                double rs = rscale ? rscale[rperm[k]] : 1.0;
                 for (p = b_ap[k]; p < b_ap[k + 1]; ++p)
-                    w[col_to_step[b_ai[p]]] = ax[b_map[p]];
+                {
+                    _uint_t orig_c = b_ai[p];
+                    _uint_t sc = b_step ? b_step[p] : col_to_step[orig_c];
+                    double cs = cscale ? cscale[orig_c] : 1.0;
+                    w[sc] = rs * ax[b_map[p]] * cs;
+                }
             }
 
             for (p = ls; p < le; ++p)
@@ -1823,7 +1849,6 @@ int nics_refactorize_real_serial(NicsLUContext *ctx, const _double_t *ax)
                 w[j] = 0.0;
                 if (row_to_sn && row_to_sn[j] >= 0)
                 {
-                    /* Rare supernode predecessor: delegate cleanly via restored w[j] */
                     const NicsSupernode *sn = &ctx->sns[row_to_sn[j]];
                     _uint_t s0 = sn->start, bs = sn->size, m = sn->col_cnt;
                     _uint_t rj = j - s0, c;
@@ -1852,15 +1877,36 @@ int nics_refactorize_real_serial(NicsLUContext *ctx, const _double_t *ax)
 
             piv = w[k];
             w[k] = 0.0;
-            for (p = us + 1; p < ue; ++p)
+            if (check_stab)
             {
-                _uint_t col = u_ai[p];
-                u_ax[p] = w[col];
-                w[col] = 0.0;
+                double apiv = fabs(piv), rmax = apiv;
+                for (p = us + 1; p < ue; ++p)
+                {
+                    _uint_t col = u_ai[p];
+                    double val = w[col];
+                    double av = fabs(val);
+                    u_ax[p] = val;
+                    w[col] = 0.0;
+                    if (av > rmax) rmax = av;
+                }
+                if (apiv < 1e-12 * rmax)
+                {
+                    ctx->stat[18] = (double)rperm[k];
+                    return NICS_ERR_NUM_SINGULAR;
+                }
+            }
+            else
+            {
+                for (p = us + 1; p < ue; ++p)
+                {
+                    _uint_t col = u_ai[p];
+                    u_ax[p] = w[col];
+                    w[col] = 0.0;
+                }
             }
             if (piv == 0.0 || nics_is_bad_double(piv))
             {
-                ctx->stat[18] = (double)ctx->row_perm[k];
+                ctx->stat[18] = (double)rperm[k];
                 return (piv == 0.0) ? NICS_ERR_NUM_SINGULAR : NICS_ERR_ABNORMAL_VAL;
             }
             u_ax[us] = piv;
