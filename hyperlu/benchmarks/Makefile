@@ -9,7 +9,7 @@ TMO      ?= 30
 
 all: bench
 
-bench: bench_hyperlu bench_suitesparse bench_nicslu bench_cktso
+bench: bench_hyperlu bench_suitesparse bench_nicslu bench_cktso bench_scaling
 
 bench_hyperlu: bench_hyperlu.c mm_loader.h $(LIB_DIR)/build/libhyperlu.a
 	$(CC) -O3 -I$(INC_DIR) $< $(LIB_DIR)/build/libhyperlu.a -o $@ -pthread -lm
@@ -22,6 +22,9 @@ bench_nicslu: bench_nicslu.c mm_loader.h
 
 bench_cktso: bench_cktso.c mm_loader.h
 	$(CC) -O3 $< -o $@ -ldl -lm
+
+bench_scaling: bench_scaling.c mm_loader.h $(LIB_DIR)/build/libhyperlu.a
+	$(CC) -O3 -I$(INC_DIR) $< $(LIB_DIR)/build/libhyperlu.a -o $@ -pthread -lm
 
 download:
 	python3 download_suitesparse.py --split all --data-dir $(DATA_DIR)
@@ -63,5 +66,10 @@ eval-blind: bench
 	python3 eval_compare.py --title "BLIND UNSEEN (15 matrices)" --hyperlu $(DATA_DIR)/hyperlu_blind.csv \
 		--baselines $(DATA_DIR)/klu_blind.csv,$(DATA_DIR)/umfpack_blind.csv,$(BASE_DIR)/nicslu202110_blind.csv,$(BASE_DIR)/cktso_blind.csv
 
+eval-scaling: bench_scaling
+	@test -f $(DATA_DIR)/dev.list || python3 download_suitesparse.py --split dev --data-dir $(DATA_DIR)
+	./bench_scaling $(DATA_DIR)/dev.list 1,2,3,4 > $(DATA_DIR)/scaling_dev.csv
+	python3 eval_scaling.py $(DATA_DIR)/scaling_dev.csv
+
 clean:
-	rm -f bench_hyperlu bench_suitesparse bench_nicslu bench_cktso
+	rm -f bench_hyperlu bench_suitesparse bench_nicslu bench_cktso bench_scaling

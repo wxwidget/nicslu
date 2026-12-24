@@ -4,6 +4,7 @@ hyperlu/benchmarks/bench_hyperlu
 hyperlu/benchmarks/bench_suitesparse
 hyperlu/benchmarks/bench_nicslu
 hyperlu/benchmarks/bench_cktso
+hyperlu/benchmarks/bench_scaling
 hyperlu/benchmarks/data/
 *.o
 *.a
