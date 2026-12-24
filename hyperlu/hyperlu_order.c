@@ -7,7 +7,7 @@
  * and Gilbert-Ng-Peyton symbolic flop/nnz estimator.
  */
 
-#include "nicslu_internal.h"
+#include "hyperlu_internal.h"
 
 /* ============================================================================
  * 1. Input Validation

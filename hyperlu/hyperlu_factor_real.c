@@ -6,7 +6,7 @@
  * plus zero-DFS flat-CSR ReFactorize (serial and thread-safe per-row kernels).
  */
 
-#include "nicslu_internal.h"
+#include "hyperlu_internal.h"
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))

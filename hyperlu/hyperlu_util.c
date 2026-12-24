@@ -5,7 +5,7 @@
  * sparse utilities (residual, transpose, symmetric expand, BMP drawing), and banner.
  */
 
-#include "nicslu_internal.h"
+#include "hyperlu_internal.h"
 #include <ctype.h>
 
 /* ============================================================================

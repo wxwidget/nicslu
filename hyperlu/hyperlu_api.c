@@ -6,7 +6,7 @@
  *   NicsLU_Factorize, NicsLU_ReFactorize, NicsLU_FactorizeMatrix.
  */
 
-#include "nicslu_internal.h"
+#include "hyperlu_internal.h"
 
 static void *temp_order_worker(void *arg)
 {

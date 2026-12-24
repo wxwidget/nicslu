@@ -6,7 +6,7 @@
  * without needing any C++ code inside the solver library.
  */
 
-#include "nicslu_internal.h"
+#include "hyperlu_internal.h"
 
 /* Slot order MUST match `struct _INicsLU` in nicslu.h verbatim! */
 static int vt_Free(INicsLU self)

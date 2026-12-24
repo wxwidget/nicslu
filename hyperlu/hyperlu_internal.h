@@ -1,5 +1,5 @@
 /*
- * nicslu_internal.h
+ * hyperlu_internal.h
  *
  * Clean-room open-source C implementation of a parallel sparse direct LU solver
  * compatible with the public NICSLU 202110 API (nicslu.h).

@@ -7,7 +7,7 @@
  * GetFactors, and DrawFactors.
  */
 
-#include "nicslu_internal.h"
+#include "hyperlu_internal.h"
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #endif

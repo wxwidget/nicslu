@@ -8,7 +8,7 @@
  *   - Zero-contention per-row execution with acquire/release row-done flags
  */
 
-#include "nicslu_internal.h"
+#include "hyperlu_internal.h"
 
 static void run_worker_job(NicsThreadWork *ws, NicsJobType job)
 {

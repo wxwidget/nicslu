@@ -9,13 +9,19 @@ TMO      ?= 30
 
 all: bench
 
-bench: bench_hyperlu bench_suitesparse
+bench: bench_hyperlu bench_suitesparse bench_nicslu bench_cktso
 
 bench_hyperlu: bench_hyperlu.c mm_loader.h $(LIB_DIR)/build/libhyperlu.a
 	$(CC) -O3 -I$(INC_DIR) $< $(LIB_DIR)/build/libhyperlu.a -o $@ -pthread -lm
 
 bench_suitesparse: bench_suitesparse.c mm_loader.h
 	$(CC) -O3 $< -o $@ -lklu -lumfpack -lamd -lcolamd -lbtf -lcholmod -lsuitesparseconfig -lblas -lm
+
+bench_nicslu: bench_nicslu.c mm_loader.h
+	$(CC) -O3 -I$(INC_DIR) $< -o $@ -ldl -lm
+
+bench_cktso: bench_cktso.c mm_loader.h
+	$(CC) -O3 $< -o $@ -ldl -lm
 
 download:
 	python3 download_suitesparse.py --split all --data-dir $(DATA_DIR)
@@ -58,4 +64,4 @@ eval-blind: bench
 		--baselines $(DATA_DIR)/klu_blind.csv,$(DATA_DIR)/umfpack_blind.csv,$(BASE_DIR)/nicslu202110_blind.csv,$(BASE_DIR)/cktso_blind.csv
 
 clean:
-	rm -f bench_hyperlu bench_suitesparse
+	rm -f bench_hyperlu bench_suitesparse bench_nicslu bench_cktso

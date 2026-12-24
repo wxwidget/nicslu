@@ -9,7 +9,7 @@
  *   - Hybrid parallel complex triangular solve + lazy flat CSR sync for GetFactors/Refine
  */
 
-#include "nicslu_internal.h"
+#include "hyperlu_internal.h"
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif

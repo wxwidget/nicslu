@@ -5,19 +5,19 @@ CFLAGS   ?= -O3 -Wall -Wextra -Wno-unused-parameter -fPIC -std=gnu11
 OPT_FMA  ?= -mfma -mavx2
 LDFLAGS  ?= -pthread -lm
 
-SRCS = nicslu_util.c \
-       nicslu_order.c \
-       nicslu_nd.c \
-       nicslu_symbolic.c \
-       nicslu_factor_real.c \
-       nicslu_factor_complex.c \
-       nicslu_mf_real.c \
-       nicslu_mf_complex.c \
-       nicslu_mf_real_ext.c \
-       nicslu_parallel.c \
-       nicslu_solve.c \
-       nicslu_vtable.c \
-       nicslu_api.c
+SRCS = hyperlu_util.c \
+       hyperlu_order.c \
+       hyperlu_nd.c \
+       hyperlu_symbolic.c \
+       hyperlu_factor_real.c \
+       hyperlu_factor_complex.c \
+       hyperlu_mf_real.c \
+       hyperlu_mf_complex.c \
+       hyperlu_mf_real_ext.c \
+       hyperlu_parallel.c \
+       hyperlu_solve.c \
+       hyperlu_vtable.c \
+       hyperlu_api.c
 
 BUILD   = build
 OBJS32  = $(patsubst %.c,$(BUILD)/obj32/%.o,$(SRCS))
@@ -36,15 +36,15 @@ nofma: $(BUILD)/libhyperlu_nofma.so
 
 int64: $(BUILD)/libhyperlu_i64.a $(BUILD)/libhyperlu_i64.so
 
-$(BUILD)/obj32/%.o: %.c nicslu_internal.h
+$(BUILD)/obj32/%.o: %.c hyperlu_internal.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(OPT_FMA) $(INC) -c $< -o $@
 
-$(BUILD)/obj64/%.o: %.c nicslu_internal.h
+$(BUILD)/obj64/%.o: %.c hyperlu_internal.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(OPT_FMA) -D__NICS_INT64 $(INC) -c $< -o $@
 
-$(BUILD)/objnf/%.o: %.c nicslu_internal.h
+$(BUILD)/objnf/%.o: %.c hyperlu_internal.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INC) -c $< -o $@
 

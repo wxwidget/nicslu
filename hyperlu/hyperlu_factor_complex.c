@@ -5,7 +5,7 @@
  * with Smith's complex division (via cached 1/U[j,j]) and fast flat-CSR ReFactorize.
  */
 
-#include "nicslu_internal.h"
+#include "hyperlu_internal.h"
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #elif defined(__SSE2__)

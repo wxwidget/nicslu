@@ -19,7 +19,7 @@
  *     any pivot is zero, NaN/Inf, or smaller than 1e-12 * max(|row|).
  */
 
-#include "nicslu_internal.h"
+#include "hyperlu_internal.h"
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #elif defined(__SSE2__)

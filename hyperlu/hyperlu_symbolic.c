@@ -5,7 +5,7 @@
  * refactorization dependency DAG, permutation parity, and flat LU factor packing.
  */
 
-#include "nicslu_internal.h"
+#include "hyperlu_internal.h"
 
 int nics_build_csc_to_csr_map(
     _uint_t n,

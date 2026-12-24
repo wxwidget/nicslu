@@ -6,7 +6,7 @@
  * and Quotient-Graph Constrained Approximate Minimum Degree (CCAMD).
  */
 
-#include "nicslu_internal.h"
+#include "hyperlu_internal.h"
 
 /* ============================================================================
  * 1. Quotient-Graph Constrained AMD (CAMD)
