@@ -2443,8 +2443,8 @@ int nics_mf_solve_real(NicsLUContext *ctx, const double *b, double *x, int trans
         ctx->threads_created && ctx->pool_size > 1 && p->n_subtrees >= 2)
     {
         int nt = ctx->pool_size;
-        if (nt > 4) nt = 4;
-        if (mf_build_solve_plan(p, 4) == NICS_OK && p->solve_ready == 1)
+        if (nt > 256) nt = 256;
+        if (mf_build_solve_plan(p, nt) == NICS_OK && p->solve_ready == 1)
         {
             p->solve_b = b;
             p->solve_x = x;
