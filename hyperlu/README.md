@@ -111,7 +111,8 @@ make eval-blind
 
 > Speedup = `T(Baseline) / T(HyperLU)` (geometric mean; **> 1.0x means HyperLU is faster**).  
 > Formal definitions of `F1`, `F4`, `R4`, `Sol`, `relres`, and the CSV schema are documented in [`benchmarks/METRICS.md`](benchmarks/METRICS.md).  
-> Strong-scaling speedup curves (`1T`–`4T`) across 19 SuiteSparse matrices are documented in [`benchmarks/SCALING.md`](benchmarks/SCALING.md).
+> Strong-scaling speedup curves (`1T`–`4T`) across 19 SuiteSparse matrices are documented in [`benchmarks/SCALING.md`](benchmarks/SCALING.md).  
+> Engineering lessons learned and experiment archive (including reverted negative experiments) are documented in [`EXPERIENCE.md`](EXPERIENCE.md).
 
 | Split | Pass (`relres < 1e-8`) | vs **KLU** (`F1 / F4 / Sol`) | vs **UMFPACK** (`F1 / F4 / Sol`) | vs **NICSLU 202110** (`F1 / F4 / Sol`) | vs **CKTSO** (`F1 / F4 / Sol`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
