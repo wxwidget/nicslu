@@ -15,6 +15,7 @@ SRCS = hyperlu_util.c \
        hyperlu_mf_complex.c \
        hyperlu_mf_real_ext.c \
        hyperlu_tail_dense.c \
+       hyperlu_et_csr.c \
        hyperlu_parallel.c \
        hyperlu_solve.c \
        hyperlu_vtable.c \

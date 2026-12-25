@@ -938,6 +938,8 @@ static int decide_threads(NicsLUContext *ctx, int req_threads, int is_refac)
         if (ctx->n > 0 && ctx->stat[3] > 0.0 && (ctx->stat[3] / (double)ctx->n) < 300.0 && ctx->n < 20000)
             min_fl = 6.0e6;
         if (is_refac && ctx->n < 1500) return 1;
+        if (ctx->et_csr_valid && ctx->n >= 10000U && (ctx->nnz_l + ctx->nnz_u) >= 100000ULL)
+            return use_t;
         if (fl_est > 0.0 && fl_est < min_fl) return 1;
         if (fl_est <= 0.0 && nnz_est < 60000) return 1;
         if (ctx->num_levels > ctx->n / 2 && ctx->n < 2000) return 1;
@@ -1011,6 +1013,21 @@ int NicsLU_Factorize(INicsLU inst, const _double_t ax[], int threads)
         }
         ctx->tail_dense_valid = 0;
         ctx->tail_dense_dirty = 0;
+    }
+
+    /* Ultra-fast Path 0.75: Zero-Barrier ETree-Forest Parallel CSR LU */
+    if (use_t > 1 && !ctx->static_piv_failed && ctx->has_sym_lu && ctx->et_csr_valid &&
+        ctx->cfg[12] == 0.0 && ctx->cfg[18] <= 0.0)
+    {
+        double saved_stat15 = ctx->stat[15];
+        ret = nics_et_factor(ctx, csr_ax, use_t, 1);
+        if (ret == NICS_OK)
+        {
+            ctx->stat[15] = saved_stat15;
+            ctx->stat[14] += 1.0;
+            goto FACTOR_DONE;
+        }
+        ctx->et_csr_valid = 0;
     }
 
     /* Fast Path: real or complex matrix with pre-built static symbolic LU + AVX2+FMA supernodes!
@@ -1158,6 +1175,18 @@ int NicsLU_ReFactorize(INicsLU inst, const _double_t ax[], int threads)
             return NICS_OK;
         }
         ctx->tail_dense_dirty = 0;
+        return ret;
+    }
+
+    if (use_t > 1 && ctx->et_csr_valid && ctx->cfg[12] == 0.0 && ctx->cfg[18] <= 0.0)
+    {
+        ret = nics_et_factor(ctx, csr_ax, use_t, 0);
+        if (ret == NICS_OK)
+        {
+            if (ctx->btf_active && ctx->btf_has_f) nics_btf_update_f_values(ctx, csr_ax);
+            if (ctx->cfg[0] != 0.0) ctx->stat[1] = nics_now_sec() - t0;
+            return NICS_OK;
+        }
         return ret;
     }
 

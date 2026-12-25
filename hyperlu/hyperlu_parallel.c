@@ -74,6 +74,18 @@ static void run_worker_job(NicsThreadWork *ws, NicsJobType job)
         return;
     }
 
+    if (job == NICS_JOB_ET_CSR)
+    {
+        nics_et_worker_entry(ctx, ws);
+        return;
+    }
+
+    if (job == NICS_JOB_ET_SOLVE)
+    {
+        nics_et_solve_worker_entry(ctx, ws);
+        return;
+    }
+
     /* Factorization / Refactorization */
     {
         int is_cplx = (job == NICS_JOB_FACTOR_COMPLEX || job == NICS_JOB_REFACTOR_COMPLEX);

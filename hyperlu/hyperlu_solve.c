@@ -744,6 +744,9 @@ int NicsLU_Solve(INicsLU inst, _double_t b[], _double_t x[])
               : nics_mf_solve_real(ctx, b, dst, 0);
     else if (ctx->tail_dense_valid && ctx->tail_dense_dirty)
         ret = nics_td_solve(ctx, b, dst);
+    else if (ctx->et_csr_valid && !ctx->mf_dirty && !ctx->tail_dense_dirty && !ctx->sn_dirty &&
+             ctx->threads_created && ctx->pool_size > 1 && (ctx->nnz_l + ctx->nnz_u) >= 250000ULL)
+        ret = nics_et_solve(ctx, b, dst);
     else
         ret = nics_solve_real(ctx, b, dst);
 

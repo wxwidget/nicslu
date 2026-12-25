@@ -676,6 +676,7 @@ void nics_free_supernodes(NicsLUContext *ctx)
     ctx->mf_is_complex = 0;
     ctx->mf_is_ext = 0;
     nics_td_free(ctx);
+    nics_et_free(ctx);
 }
 
 int nics_build_supernodes(NicsLUContext *ctx)
@@ -854,6 +855,7 @@ void nics_try_build_mf(NicsLUContext *ctx)
     ctx->mf_is_complex = 0;
     ctx->mf_is_ext = 0;
     nics_td_free(ctx);
+    nics_et_free(ctx);
 
     if (ctx->b_ap && ctx->b_ai && ctx->col_to_step)
     {
@@ -1478,6 +1480,8 @@ SYM_LU_COMMIT:
         nics_build_supernodes(ctx);
         nics_build_refactor_deps(ctx);
         nics_td_build(ctx);
+        if (!ctx->tail_dense_valid)
+            nics_et_build(ctx);
     }
     nics_btf_update_f_steps(ctx);
 

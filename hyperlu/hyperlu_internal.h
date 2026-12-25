@@ -180,7 +180,9 @@ typedef enum
     NICS_JOB_MF_REAL_EXT,
     NICS_JOB_MF_SOLVE_REAL_EXT,
     NICS_JOB_FACTOR_COMPLEX_DYN,
-    NICS_JOB_TAIL_DENSE
+    NICS_JOB_TAIL_DENSE,
+    NICS_JOB_ET_CSR,
+    NICS_JOB_ET_SOLVE
 } NicsJobType;
 
 /* Dense supernode block: consecutive steps [start, start + size)
@@ -406,6 +408,10 @@ typedef struct NicsLUContext
     void            *tail_dense;
     int              tail_dense_valid;
     int              tail_dense_dirty;
+
+    /* Zero-barrier ETree-Forest CSR LU + parallel solve (hyperlu_et_csr.c) */
+    void            *et_csr;
+    int              et_csr_valid;
 
     /* Solve scratch buffers (length n) */
     _double_t *solve_y;
@@ -638,6 +644,14 @@ int  nics_td_factor(NicsLUContext *ctx, const _double_t *ax, int threads);
 void nics_td_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws);
 int  nics_td_solve(NicsLUContext *ctx, const _double_t *b, _double_t *x);
 void nics_td_sync_to_flat(NicsLUContext *ctx);
+
+/* Zero-barrier ETree-Forest CSR LU + parallel solve (hyperlu_et_csr.c) */
+int  nics_et_build(NicsLUContext *ctx);
+void nics_et_free(NicsLUContext *ctx);
+int  nics_et_factor(NicsLUContext *ctx, const _double_t *ax, int threads, int check_stab);
+void nics_et_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws);
+int  nics_et_solve(NicsLUContext *ctx, const _double_t *b, _double_t *x);
+void nics_et_solve_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws);
 
 /* Parallel dispatcher (nicslu_parallel.c) */
 int  nics_parallel_dispatch(NicsLUContext *ctx, NicsJobType job);
