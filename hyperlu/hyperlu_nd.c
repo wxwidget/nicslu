@@ -746,8 +746,9 @@ static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part)
     _int_t  *posA   = (_int_t *)malloc((size_t)n * sizeof(_int_t));
     _int_t  *posB   = (_int_t *)malloc((size_t)n * sizeof(_int_t));
     unsigned char *locked = (unsigned char *)calloc((size_t)n, sizeof(unsigned char));
-    _uint_t *hist_v = (_uint_t *)malloc(((size_t)n * 2 + 16) * sizeof(_uint_t));
-    unsigned char *hist_old = (unsigned char *)malloc(((size_t)n * 2 + 16) * sizeof(unsigned char));
+    _uint_t hist_cap = n * 2U + 64U;
+    _uint_t *hist_v = (_uint_t *)malloc((size_t)hist_cap * sizeof(_uint_t));
+    unsigned char *hist_old = (unsigned char *)malloc((size_t)hist_cap * sizeof(unsigned char));
     NDMaxHeap hA, hB;
 
     if (!b_degA || !b_degB || !keysA || !keysB || !nodA || !nodB ||
@@ -776,12 +777,12 @@ static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part)
 
     for (i = 0; i < n; ++i) vw_part[part[i]] += g->vwgt[i];
 
-    int max_pass = (n > 8192U) ? 2 : 4;
+    int max_pass = (n > 16384U) ? 3 : 4;
     for (int pass = 0; pass < max_pass; ++pass)
     {
         _uint_t n_hist = 0, best_hist = 0, bad_moves = 0;
         _uint_t best_s = vw_part[2];
-        _uint_t max_side = (_uint_t)(0.54 * (double)g->total_vw) + 4U;
+        _uint_t max_side = (_uint_t)(0.60 * (double)g->total_vw) + 4U;
         _uint_t bad_limit = (_uint_t)(sqrt((double)n) * 3.0) + 24U;
         int improved = 0;
 
@@ -812,6 +813,7 @@ static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part)
             }
         }
 
+        long best_bal = labs((long)vw_part[0] - (long)vw_part[1]);
         while ((hA.sz > 0 || hB.sz > 0) && bad_moves < bad_limit && n_hist < 2 * n)
         {
             int choose = -1; /* 0 = move S->A, 1 = move S->B */
@@ -838,6 +840,21 @@ static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part)
 
             unsigned char to = (unsigned char)choose;
             unsigned char opp = (unsigned char)(1 - choose);
+            _uint_t need_cap = n_hist + 1U + (g->xadj[u + 1] - g->xadj[u]);
+            if (need_cap > hist_cap)
+            {
+                _uint_t ncap = hist_cap * 2U;
+                if (ncap < need_cap) ncap = need_cap + 64U;
+                _uint_t *nv = (_uint_t *)realloc(hist_v, (size_t)ncap * sizeof(_uint_t));
+                unsigned char *no = (unsigned char *)realloc(hist_old, (size_t)ncap * sizeof(unsigned char));
+                if (!nv || !no)
+                {
+                    if (nv) hist_v = nv;
+                    if (no) hist_old = no;
+                    break;
+                }
+                hist_v = nv; hist_old = no; hist_cap = ncap;
+            }
             locked[u] = 1;
             hist_v[n_hist] = u;
             hist_old[n_hist] = 2;
@@ -847,15 +864,11 @@ static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part)
             vw_part[2] -= g->vwgt[u];
             vw_part[to] += g->vwgt[u];
 
-            /* Update direct neighbors of u:
-             * - If v was in opp, v MUST move into S!
-             * - If v was already in S, its b_deg into 'to' increases (less cost to move S->to? Wait: b_degA is B neighbors, b_degB is A neighbors!) */
             for (_uint_t p = g->xadj[u]; p < g->xadj[u + 1]; ++p)
             {
                 _uint_t v = g->adjncy[p];
                 if (part[v] == opp)
                 {
-                    /* Move v: opp -> S */
                     hist_v[n_hist] = v;
                     hist_old[n_hist] = opp;
                     n_hist++;
@@ -863,7 +876,6 @@ static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part)
                     vw_part[opp] -= g->vwgt[v];
                     vw_part[2] += g->vwgt[v];
 
-                    /* Compute b_degA[v], b_degB[v] and update neighbors of v in S */
                     _uint_t da = 0, db = 0;
                     for (_uint_t p2 = g->xadj[v]; p2 < g->xadj[v + 1]; ++p2)
                     {
@@ -872,7 +884,6 @@ static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part)
                         else if (part[wv] == 0) db += g->vwgt[wv];
                         else if (part[wv] == 2 && !locked[wv])
                         {
-                            /* wv lost an opp-neighbor v! */
                             if (opp == 1)
                             {
                                 if (b_degA[wv] >= g->vwgt[v]) b_degA[wv] -= g->vwgt[v];
@@ -895,7 +906,6 @@ static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part)
                 }
                 else if (part[v] == 2 && !locked[v])
                 {
-                    /* u left S and moved into 'to', so v gained neighbor u in 'to' -> hurts moving v into 'opp' */
                     if (to == 1)
                     {
                         b_degA[v] += g->vwgt[u];
@@ -909,12 +919,12 @@ static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part)
                 }
             }
 
-            if (vw_part[2] < best_s ||
-                (vw_part[2] == best_s &&
-                 labs((long)vw_part[0] - (long)vw_part[1]) < labs((long)(g->total_vw / 2) - (long)vw_part[0])))
+            long cur_bal = labs((long)vw_part[0] - (long)vw_part[1]);
+            if (vw_part[2] < best_s || (vw_part[2] == best_s && cur_bal < best_bal))
             {
                 if (vw_part[2] < best_s) improved = 1;
                 best_s = vw_part[2];
+                best_bal = cur_bal;
                 best_hist = n_hist;
                 bad_moves = 0;
             }
@@ -934,6 +944,43 @@ static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part)
             vw_part[oldp] += g->vwgt[v];
         }
         if (!improved) break;
+    }
+
+    /* 1-sided zero-cost separator squeeze: absorb redundant S vertices that touch only A or only B */
+    {
+        int squeezed = 1;
+        while (squeezed)
+        {
+            squeezed = 0;
+            for (i = 0; i < n; ++i)
+            {
+                if (part[i] != 2) continue;
+                int hasA = 0, hasB = 0;
+                for (_uint_t p = g->xadj[i]; p < g->xadj[i + 1]; ++p)
+                {
+                    unsigned char pv = part[g->adjncy[p]];
+                    if (pv == 0) hasA = 1;
+                    else if (pv == 1) hasB = 1;
+                    if (hasA && hasB) break;
+                }
+                if (!hasA && !hasB)
+                {
+                    unsigned char to = (vw_part[0] <= vw_part[1]) ? 0 : 1;
+                    part[i] = to; vw_part[2] -= g->vwgt[i]; vw_part[to] += g->vwgt[i];
+                    squeezed = 1;
+                }
+                else if (hasA && !hasB)
+                {
+                    part[i] = 0; vw_part[2] -= g->vwgt[i]; vw_part[0] += g->vwgt[i];
+                    squeezed = 1;
+                }
+                else if (hasB && !hasA)
+                {
+                    part[i] = 1; vw_part[2] -= g->vwgt[i]; vw_part[1] += g->vwgt[i];
+                    squeezed = 1;
+                }
+            }
+        }
     }
 
     free(b_degA); free(b_degB); free(keysA); free(keysB);
@@ -1156,7 +1203,7 @@ static void nd_build_csets_rec(
     _uint_t *cset, _uint_t *cset_counter, int depth)
 {
     _uint_t n = g->n, i;
-    if (n <= 1536 || depth >= 10)
+    if (n <= 192 || depth >= 16)
     {
         _uint_t cid = (*cset_counter)++;
         for (i = 0; i < n; ++i) cset[orig_ids[i]] = cid;
@@ -1174,7 +1221,7 @@ static void nd_build_csets_rec(
 
     _uint_t cnt[3] = {0, 0, 0};
     for (i = 0; i < n; ++i) cnt[part[i]]++;
-    if (cnt[0] < 128 || cnt[1] < 128)
+    if (cnt[0] < 48 || cnt[1] < 48)
     {
         free(part);
         _uint_t cid = (*cset_counter)++;
