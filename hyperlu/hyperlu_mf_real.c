@@ -93,6 +93,7 @@ typedef struct NicsMFPlan
     _Alignas(64) volatile int par_next_sub;
     _Alignas(64) volatile int par_barrier_cnt;
     _Alignas(64) volatile int par_barrier_gen;
+    _Alignas(64) volatile int par_barrier_waiters;
     _Alignas(64) volatile int par_error;
     _uint_t      par_sing_row;
     const double *par_ax;
@@ -1372,27 +1373,8 @@ static int mf_spine_assemble_and_panel(
 /* Note: allocate spine_cb for direct-child subtree roots of spine nodes! */
 static inline void mf_barrier_wait(NicsMFPlan *p, int n_act, int *my_gen)
 {
-    int target = *my_gen + 1;
-    if (__atomic_add_fetch(&p->par_barrier_cnt, 1, __ATOMIC_ACQ_REL) == n_act)
-    {
-        __atomic_store_n(&p->par_barrier_cnt, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&p->par_barrier_gen, target, __ATOMIC_RELEASE);
-    }
-    else
-    {
-        int spins = 0;
-        while (__atomic_load_n(&p->par_barrier_gen, __ATOMIC_ACQUIRE) < target)
-        {
-            if (++spins < 1024)
-            {
-#if defined(__x86_64__) || defined(_M_X64)
-                __asm__ __volatile__("pause");
-#endif
-            }
-            else { sched_yield(); spins = 0; }
-        }
-    }
-    *my_gen = target;
+    nics_fast_barrier_wait(&p->par_barrier_cnt, &p->par_barrier_gen, &p->par_barrier_waiters, n_act);
+    (*my_gen)++;
 }
 
 /* Ensure direct-child subtree roots of spine nodes have a spine_cb slot! */
@@ -2074,6 +2056,7 @@ int nics_mf_factor_parallel(NicsLUContext *ctx, const _double_t *ax, int threads
     p->par_next_sub = 0;
     p->par_barrier_cnt = 0;
     p->par_barrier_gen = 0;
+    p->par_barrier_waiters = 0;
     p->par_error = NICS_OK;
     ctx->active_threads = threads;
 
@@ -2164,10 +2147,33 @@ static int mf_build_solve_plan(NicsMFPlan *p, int n_threads)
     return NICS_OK;
 }
 
+#if defined(NICS_MF_CAN_AVX512)
+__attribute__((target("avx512f,fma")))
+static inline double mf_dot_pd_avx512(const double * __restrict a, const double * __restrict b, _uint_t len)
+{
+    __m512d acc0 = _mm512_setzero_pd(), acc1 = _mm512_setzero_pd();
+    _uint_t c = 0;
+    for (; c + 15 < len; c += 16)
+    {
+        acc0 = _mm512_fmadd_pd(_mm512_loadu_pd(a + c),     _mm512_loadu_pd(b + c),     acc0);
+        acc1 = _mm512_fmadd_pd(_mm512_loadu_pd(a + c + 8), _mm512_loadu_pd(b + c + 8), acc1);
+    }
+    for (; c + 7 < len; c += 8)
+        acc0 = _mm512_fmadd_pd(_mm512_loadu_pd(a + c), _mm512_loadu_pd(b + c), acc0);
+    double sum = _mm512_reduce_add_pd(_mm512_add_pd(acc0, acc1));
+    for (; c < len; ++c) sum += a[c] * b[c];
+    return sum;
+}
+#endif
+
 static inline double mf_dot_pd(const double * __restrict a, const double * __restrict b, _uint_t len)
 {
     _uint_t c = 0;
     double sum = 0.0;
+#if defined(NICS_MF_CAN_AVX512)
+    if (len >= 16U && mf_use_avx512f())
+        return mf_dot_pd_avx512(a, b, len);
+#endif
 #if defined(__AVX2__) && defined(__FMA__)
     if (len >= 8)
     {
@@ -2201,6 +2207,9 @@ void nics_mf_solve_worker_entry(NicsLUContext *ctx, int tid)
     const double *diag_inv = ctx->diag_inv;
     const _int_t *sp_pos = p->solve_spine_pos;
     double *my_acc = p->solve_acc[tid];
+    double ztmp_loc[512];
+    double *ztmp = ztmp_loc;
+    _uint_t zcap = 512U;
     _uint_t k, i;
 
     if (tid >= n_act) return;
@@ -2285,25 +2294,18 @@ void nics_mf_solve_worker_entry(NicsLUContext *ctx, int tid)
         _uint_t bs = sn->bs, m = sn->m, bld = sn->bs_ld, s0 = sn->s0;
         const double *D = sn->D, *L = sn->L;
         const _uint_t *cols = sn->cols;
-        if (m >= 64U && bs >= 16U)
+        if (m >= 128U && bs >= 32U)
         {
             if (tid == 0)
             {
-                _uint_t r, c;
-                for (r = 0; r < bs; ++r)
-                {
-                    double v = y[s0 + r];
-                    const double *dr = D + (size_t)r * bld;
-                    for (c = 0; c < r; ++c) v -= dr[c] * y[s0 + c];
-                    y[s0 + r] = v;
-                }
+                for (_uint_t r = 0; r < bs; ++r)
+                    y[s0 + r] -= mf_dot_pd(D + (size_t)r * bld, y + s0, r);
             }
             mf_barrier_wait(p, n_act, &my_gen);
             {
                 _uint_t r0 = ((_uint_t)tid * m) / (_uint_t)n_act;
                 _uint_t r1 = ((_uint_t)(tid + 1) * m) / (_uint_t)n_act;
-                _uint_t ri;
-                for (ri = r0; ri < r1; ++ri)
+                for (_uint_t ri = r0; ri < r1; ++ri)
                     y[cols[ri]] -= mf_dot_pd(L + (size_t)ri * bld, y + s0, bs);
             }
             mf_barrier_wait(p, n_act, &my_gen);
@@ -2312,51 +2314,55 @@ void nics_mf_solve_worker_entry(NicsLUContext *ctx, int tid)
         {
             if (tid == 0)
             {
-                _uint_t r, c, ri;
-                for (r = 0; r < bs; ++r)
-                {
-                    double v = y[s0 + r];
-                    const double *dr = D + (size_t)r * bld;
-                    for (c = 0; c < r; ++c) v -= dr[c] * y[s0 + c];
-                    y[s0 + r] = v;
-                }
-                for (ri = 0; ri < m; ++ri)
+                for (_uint_t r = 0; r < bs; ++r)
+                    y[s0 + r] -= mf_dot_pd(D + (size_t)r * bld, y + s0, r);
+                for (_uint_t ri = 0; ri < m; ++ri)
                     y[cols[ri]] -= mf_dot_pd(L + (size_t)ri * bld, y + s0, bs);
             }
             mf_barrier_wait(p, n_act, &my_gen);
         }
     }
 
-    /* 5. Backward U Phase 1: spine nodes in reverse postorder */
+    /* 5. Backward U Phase 1: spine nodes in reverse postorder (pre-gathered ztmp + AVX-512F!) */
     for (i = p->n_spine; i > 0; --i)
     {
         const NicsMFSN *sn = &p->sns[p->spine_order[i - 1]];
         _uint_t bs = sn->bs, m = sn->m, bld = sn->bs_ld, uld = sn->m_ld, s0 = sn->s0;
         const double *D = sn->D, *U = sn->U;
         const _uint_t *cols = sn->cols;
-        if (m >= 64U && bs >= 16U)
+        if (m > zcap)
+        {
+            double *nz = (double *)malloc((size_t)m * sizeof(double));
+            if (nz) { if (ztmp != ztmp_loc) free(ztmp); ztmp = nz; zcap = m; }
+        }
+        if (m >= 128U && bs >= 32U)
         {
             _uint_t r0 = ((_uint_t)tid * bs) / (_uint_t)n_act;
             _uint_t r1 = ((_uint_t)(tid + 1) * bs) / (_uint_t)n_act;
-            _uint_t ru, q;
-            for (ru = r0; ru < r1; ++ru)
+            if (m <= zcap)
             {
-                const double *ur = U + (size_t)ru * uld;
-                double s = 0.0;
-                for (q = 0; q < m; ++q) s += ur[q] * y[cols[q]];
-                y[s0 + ru] -= s;
+                for (_uint_t q = 0; q < m; ++q) ztmp[q] = y[cols[q]];
+                for (_uint_t ru = r0; ru < r1; ++ru)
+                    y[s0 + ru] -= mf_dot_pd(U + (size_t)ru * uld, ztmp, m);
+            }
+            else
+            {
+                for (_uint_t ru = r0; ru < r1; ++ru)
+                {
+                    const double *ur = U + (size_t)ru * uld;
+                    double s = 0.0;
+                    for (_uint_t q = 0; q < m; ++q) s += ur[q] * y[cols[q]];
+                    y[s0 + ru] -= s;
+                }
             }
             mf_barrier_wait(p, n_act, &my_gen);
             if (tid == 0)
             {
-                _int_t r;
-                for (r = (_int_t)bs - 1; r >= 0; --r)
+                for (_int_t r = (_int_t)bs - 1; r >= 0; --r)
                 {
-                    double v = y[s0 + (_uint_t)r];
-                    const double *dr = D + (size_t)r * bld;
-                    _uint_t c;
-                    for (c = (_uint_t)r + 1; c < bs; ++c) v -= dr[c] * y[s0 + c];
-                    y[s0 + (_uint_t)r] = v * diag_inv[s0 + (_uint_t)r];
+                    _uint_t ru = (_uint_t)r;
+                    double v = y[s0 + ru] - mf_dot_pd(D + (size_t)ru * bld + ru + 1, y + s0 + ru + 1, bs - ru - 1);
+                    y[s0 + ru] = v * diag_inv[s0 + ru];
                 }
             }
             mf_barrier_wait(p, n_act, &my_gen);
@@ -2365,24 +2371,34 @@ void nics_mf_solve_worker_entry(NicsLUContext *ctx, int tid)
         {
             if (tid == 0)
             {
-                _int_t r;
-                for (r = (_int_t)bs - 1; r >= 0; --r)
+                if (m > 0 && m <= zcap)
                 {
-                    double v = y[s0 + (_uint_t)r];
-                    const double *dr = D + (size_t)r * bld;
-                    const double *ur = U + (size_t)r * uld;
-                    _uint_t c, q;
-                    for (q = 0; q < m; ++q) v -= ur[q] * y[cols[q]];
-                    for (c = (_uint_t)r + 1; c < bs; ++c) v -= dr[c] * y[s0 + c];
-                    y[s0 + (_uint_t)r] = v * diag_inv[s0 + (_uint_t)r];
+                    for (_uint_t q = 0; q < m; ++q) ztmp[q] = y[cols[q]];
+                    for (_int_t r = (_int_t)bs - 1; r >= 0; --r)
+                    {
+                        _uint_t ru = (_uint_t)r;
+                        double v = y[s0 + ru] - mf_dot_pd(U + (size_t)ru * uld, ztmp, m)
+                                              - mf_dot_pd(D + (size_t)ru * bld + ru + 1, y + s0 + ru + 1, bs - ru - 1);
+                        y[s0 + ru] = v * diag_inv[s0 + ru];
+                    }
+                }
+                else
+                {
+                    for (_int_t r = (_int_t)bs - 1; r >= 0; --r)
+                    {
+                        _uint_t ru = (_uint_t)r;
+                        double v = y[s0 + ru];
+                        const double *ur = U + (size_t)ru * uld;
+                        for (_uint_t q = 0; q < m; ++q) v -= ur[q] * y[cols[q]];
+                        v -= mf_dot_pd(D + (size_t)ru * bld + ru + 1, y + s0 + ru + 1, bs - ru - 1);
+                        y[s0 + ru] = v * diag_inv[s0 + ru];
+                    }
                 }
             }
             mf_barrier_wait(p, n_act, &my_gen);
         }
     }
 
-    /* Reset atomic counter cleanly using thread 0 before Phase 2? Already reset via separate field?
-     * Reuse par_barrier_cnt safely: wait, use par_error as backward subtree counter (initialized to 0)! */
     /* 6. Backward U Phase 2: independent subtrees run lock-free in parallel (spine y[] is read-only!) */
     for (;;)
     {
@@ -2397,27 +2413,44 @@ void nics_mf_solve_worker_entry(NicsLUContext *ctx, int tid)
             _uint_t bs = sn->bs, m = sn->m, bld = sn->bs_ld, uld = sn->m_ld, s0 = sn->s0;
             const double *D = sn->D, *U = sn->U;
             const _uint_t *cols = sn->cols;
-            _int_t r;
             if (bs == 1)
             {
                 double v = y[s0];
-                _uint_t j;
-                for (j = 0; j < m; ++j) v -= U[j] * y[cols[j]];
+                for (_uint_t j = 0; j < m; ++j) v -= U[j] * y[cols[j]];
                 y[s0] = v * diag_inv[s0];
                 continue;
             }
-            for (r = (_int_t)bs - 1; r >= 0; --r)
+            if (m > zcap)
             {
-                double v = y[s0 + (_uint_t)r];
-                const double *dr = D + (size_t)r * bld;
-                const double *ur = U + (size_t)r * uld;
-                _uint_t c, j;
-                for (j = 0; j < m; ++j) v -= ur[j] * y[cols[j]];
-                for (c = (_uint_t)r + 1; c < bs; ++c) v -= dr[c] * y[s0 + c];
-                y[s0 + (_uint_t)r] = v * diag_inv[s0 + (_uint_t)r];
+                double *nz = (double *)malloc((size_t)m * sizeof(double));
+                if (nz) { if (ztmp != ztmp_loc) free(ztmp); ztmp = nz; zcap = m; }
+            }
+            if (m > 0 && m <= zcap)
+            {
+                for (_uint_t j = 0; j < m; ++j) ztmp[j] = y[cols[j]];
+                for (_int_t r = (_int_t)bs - 1; r >= 0; --r)
+                {
+                    _uint_t ru = (_uint_t)r;
+                    double v = y[s0 + ru] - mf_dot_pd(U + (size_t)ru * uld, ztmp, m)
+                                          - mf_dot_pd(D + (size_t)ru * bld + ru + 1, y + s0 + ru + 1, bs - ru - 1);
+                    y[s0 + ru] = v * diag_inv[s0 + ru];
+                }
+            }
+            else
+            {
+                for (_int_t r = (_int_t)bs - 1; r >= 0; --r)
+                {
+                    _uint_t ru = (_uint_t)r;
+                    double v = y[s0 + ru];
+                    const double *ur = U + (size_t)ru * uld;
+                    for (_uint_t j = 0; j < m; ++j) v -= ur[j] * y[cols[j]];
+                    v -= mf_dot_pd(D + (size_t)ru * bld + ru + 1, y + s0 + ru + 1, bs - ru - 1);
+                    y[s0 + ru] = v * diag_inv[s0 + ru];
+                }
             }
         }
     }
+    if (ztmp != ztmp_loc) free(ztmp);
     mf_barrier_wait(p, n_act, &my_gen);
 
     /* 7. Parallel scatter x[col_perm[k]] = y[k] */
@@ -2452,6 +2485,7 @@ int nics_mf_solve_real(NicsLUContext *ctx, const double *b, double *x, int trans
             p->par_error = 0; /* reused as backward subtree work index */
             p->par_barrier_cnt = 0;
             p->par_barrier_gen = 0;
+            p->par_barrier_waiters = 0;
             ctx->active_threads = nt;
             nics_parallel_dispatch(ctx, NICS_JOB_MF_SOLVE_REAL);
             return NICS_OK;

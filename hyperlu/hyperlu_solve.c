@@ -742,6 +742,8 @@ int NicsLU_Solve(INicsLU inst, _double_t b[], _double_t x[])
         ret = ctx->mf_is_ext
               ? nics_mf_solve_real_ext(ctx, b, dst, 0)
               : nics_mf_solve_real(ctx, b, dst, 0);
+    else if (ctx->tail_dense_valid && ctx->tail_dense_dirty)
+        ret = nics_td_solve(ctx, b, dst);
     else
         ret = nics_solve_real(ctx, b, dst);
 

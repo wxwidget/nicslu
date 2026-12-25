@@ -36,6 +36,56 @@
 #include <unistd.h>
 #include <sched.h>
 #endif
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+static inline void nics_futex_wait_eq(volatile int *addr, int expected)
+{
+    syscall(SYS_futex, (int *)addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
+}
+static inline void nics_futex_wake_all(volatile int *addr)
+{
+    syscall(SYS_futex, (int *)addr, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
+#endif
+
+static inline void nics_fast_barrier_wait(volatile int *cnt, volatile int *gen, volatile int *waiters, int nth)
+{
+    int g = __atomic_load_n(gen, __ATOMIC_RELAXED);
+    if (__atomic_add_fetch(cnt, 1, __ATOMIC_ACQ_REL) == nth)
+    {
+        __atomic_store_n(cnt, 0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(gen, 1, __ATOMIC_SEQ_CST);
+#if defined(__linux__)
+        if (__atomic_exchange_n(waiters, 0, __ATOMIC_SEQ_CST))
+            nics_futex_wake_all(gen);
+#endif
+    }
+    else
+    {
+        int spins = 0;
+        while (__atomic_load_n(gen, __ATOMIC_ACQUIRE) == g)
+        {
+            if (++spins < 512)
+            {
+#if defined(__x86_64__) || defined(_M_X64)
+                __asm__ __volatile__("pause");
+#endif
+            }
+            else
+            {
+#if defined(__linux__)
+                __atomic_store_n(waiters, 1, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(gen, __ATOMIC_SEQ_CST) == g)
+                    nics_futex_wait_eq(gen, g);
+#else
+                sched_yield();
+                spins = 0;
+#endif
+            }
+        }
+    }
+}
 
 #include "nicslu.h"
 
@@ -129,7 +179,8 @@ typedef enum
     NICS_JOB_MF_SOLVE_CPLX,
     NICS_JOB_MF_REAL_EXT,
     NICS_JOB_MF_SOLVE_REAL_EXT,
-    NICS_JOB_FACTOR_COMPLEX_DYN
+    NICS_JOB_FACTOR_COMPLEX_DYN,
+    NICS_JOB_TAIL_DENSE
 } NicsJobType;
 
 /* Dense supernode block: consecutive steps [start, start + size)
@@ -350,6 +401,11 @@ typedef struct NicsLUContext
     int              mf_is_complex;
     int              mf_is_ext;
     int              static_piv_failed;
+
+    /* Two-phase sparse-prefix + dense trailing Schur complement LU (hyperlu_tail_dense.c) */
+    void            *tail_dense;
+    int              tail_dense_valid;
+    int              tail_dense_dirty;
 
     /* Solve scratch buffers (length n) */
     _double_t *solve_y;
@@ -574,6 +630,14 @@ void nics_mf_worker_real_ext_entry(NicsLUContext *ctx, int tid);
 void nics_mf_solve_real_ext_worker_entry(NicsLUContext *ctx, int tid);
 int  nics_mf_solve_real_ext(NicsLUContext *ctx, const _double_t *b, _double_t *x, int trans);
 void nics_mf_sync_real_ext_to_flat(NicsLUContext *ctx);
+
+/* Two-phase sparse-prefix + dense trailing Schur complement LU (hyperlu_tail_dense.c) */
+int  nics_td_build(NicsLUContext *ctx);
+void nics_td_free(NicsLUContext *ctx);
+int  nics_td_factor(NicsLUContext *ctx, const _double_t *ax, int threads);
+void nics_td_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws);
+int  nics_td_solve(NicsLUContext *ctx, const _double_t *b, _double_t *x);
+void nics_td_sync_to_flat(NicsLUContext *ctx);
 
 /* Parallel dispatcher (nicslu_parallel.c) */
 int  nics_parallel_dispatch(NicsLUContext *ctx, NicsJobType job);

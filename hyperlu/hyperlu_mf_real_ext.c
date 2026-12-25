@@ -486,6 +486,7 @@ typedef struct {
     _Alignas(64) _uint_t par_tile_next;
     _Alignas(64) int     par_bar_cnt;
     _Alignas(64) int     par_bar_gen;
+    _Alignas(64) int     par_bar_waiters;
 
     /* Per-thread LIFO CB stacks & frontal buffers */
     double    **cb_stacks;
@@ -1543,27 +1544,7 @@ static int rmfe_run_subtree(
 
 static void rmfe_barrier(NicsRMFEPlan *p, int nth)
 {
-    int gen = __atomic_load_n(&p->par_bar_gen, __ATOMIC_RELAXED);
-    int arrived = __atomic_add_fetch(&p->par_bar_cnt, 1, __ATOMIC_ACQ_REL);
-    if (arrived == nth)
-    {
-        __atomic_store_n(&p->par_bar_cnt, 0, __ATOMIC_RELEASE);
-        __atomic_add_fetch(&p->par_bar_gen, 1, __ATOMIC_RELEASE);
-    }
-    else
-    {
-        int spins = 0;
-        while (__atomic_load_n(&p->par_bar_gen, __ATOMIC_ACQUIRE) == gen)
-        {
-            if (++spins < 65536)
-            {
-#if defined(__x86_64__) || defined(_M_X64)
-                __asm__ __volatile__("pause");
-#endif
-            }
-            else { sched_yield(); spins = 0; }
-        }
-    }
+    nics_fast_barrier_wait(&p->par_bar_cnt, &p->par_bar_gen, &p->par_bar_waiters, nth);
 }
 
 void nics_mf_worker_real_ext_entry(NicsLUContext *ctx, int tid)
@@ -1769,6 +1750,7 @@ int nics_mf_factor_real_ext_parallel(NicsLUContext *ctx, const _double_t *ax, in
     p->par_sub_next = 0;
     p->par_bar_cnt = 0;
     p->par_bar_gen = 0;
+    p->par_bar_waiters = 0;
     p->par_err = NICS_OK;
     p->par_sing_row = 0;
 
@@ -2043,6 +2025,7 @@ int nics_mf_solve_real_ext(NicsLUContext *ctx, const _double_t *b, _double_t *x,
         p->par_sub_next = 0;
         p->par_bar_cnt = 0;
         p->par_bar_gen = 0;
+        p->par_bar_waiters = 0;
         nics_parallel_dispatch(ctx, NICS_JOB_MF_SOLVE_REAL_EXT);
     }
     else

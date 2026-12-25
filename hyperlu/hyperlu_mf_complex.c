@@ -540,6 +540,7 @@ typedef struct {
     _Alignas(64) _uint_t par_tile_next;
     _Alignas(64) int     par_bar_cnt;
     _Alignas(64) int     par_bar_gen;
+    _Alignas(64) int     par_bar_waiters;
 
     /* Per-thread LIFO CB stacks & frontal buffers */
     double   **cb_stacks;
@@ -559,6 +560,7 @@ typedef struct {
     _uint_t   *blk_f_start;
     _uint_t   *blk_f_end;
     _uint_t    n_blks;
+    _uint_t   *piv_all;    /* length n: local in-front row pivots per supernode [s0..s0+bs) */
 } NicsCMFPlan;
 
 void nics_mf_free_complex(NicsLUContext *ctx)
@@ -618,6 +620,7 @@ void nics_mf_free_complex(NicsLUContext *ctx)
     free(p->solve_yi);
     free(p->solve_tmpr);
     free(p->solve_tmpi);
+    free(p->piv_all);
     free(p->blk_f_start);
     free(p->blk_f_end);
     free(p);
@@ -676,7 +679,7 @@ int nics_mf_build_complex(NicsLUContext *ctx)
 
     nics_mf_free_complex(ctx);
 
-    if (!ctx->is_complex || !ctx->use_flat_lu || n < 3000)
+    if (!ctx->is_complex || !ctx->use_flat_lu || n < 2000)
         return NICS_OK;
     if (ctx->cfg[12] != 0.0 || ctx->cfg[18] > 0.0)
         return NICS_OK;
@@ -1115,7 +1118,9 @@ int nics_mf_build_complex(NicsLUContext *ctx)
     p->solve_yi   = (double *)malloc((size_t)n * sizeof(double));
     p->solve_tmpr = (double *)malloc((p->max_m ? p->max_m : 1) * sizeof(double));
     p->solve_tmpi = (double *)malloc((p->max_m ? p->max_m : 1) * sizeof(double));
-    if (!p->solve_yr || !p->solve_yi || !p->solve_tmpr || !p->solve_tmpi) goto FAIL;
+    p->piv_all    = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    if (!p->solve_yr || !p->solve_yi || !p->solve_tmpr || !p->solve_tmpi || !p->piv_all) goto FAIL;
+    for (_uint_t i = 0; i < n; ++i) p->piv_all[i] = i;
 
     ctx->mf_plan = p;
     ctx->mf_valid = 1;
@@ -1209,23 +1214,70 @@ static void cmf_scatter_and_assemble(
     }
 }
 
+static void cmf_zlaswp_cols(
+    double *Fr, double *Fi, size_t ld,
+    const _uint_t *piv_loc, _uint_t k0, _uint_t k1, _uint_t c0, _uint_t c1)
+{
+    _uint_t len;
+    if (!piv_loc || c0 >= c1) return;
+    len = c1 - c0;
+    for (_uint_t k = k0; k < k1; ++k)
+    {
+        _uint_t pr = piv_loc[k];
+        if (pr == k) continue;
+        double *rkr = Fr + (size_t)k * ld + c0, *rki = Fi + (size_t)k * ld + c0;
+        double *rpr = Fr + (size_t)pr * ld + c0, *rpi = Fi + (size_t)pr * ld + c0;
+        for (_uint_t j = 0; j < len; ++j)
+        {
+            double tr = rkr[j]; rkr[j] = rpr[j]; rpr[j] = tr;
+            double ti = rki[j]; rki[j] = rpi[j]; rpi[j] = ti;
+        }
+    }
+}
+
 #ifdef NICS_CMF_CAN_AVX512
 __attribute__((target("avx512f,fma")))
 static int cmf_factor_panel_cols_avx512(
     NicsLUContext *ctx, const NicsCMFSN *sn,
     double *Fr, double *Fi, _uint_t k0, _uint_t k1,
-    int check_stab, _uint_t *sing_row)
+    _uint_t *piv_loc, int check_stab, _uint_t *sing_row)
 {
-    _uint_t F = sn->bs + sn->m, ld = sn->f_ld;
+    _uint_t bs = sn->bs, F = bs + sn->m, ld = sn->f_ld;
     double *diag_inv = ctx->diag_inv;
     _uint_t k, r;
 
     for (k = k0; k < k1; ++k)
     {
+        /* In-front partial pivoting among fully summed rows [k .. bs) */
+        _uint_t piv_r = k;
+        double pabs2 = Fr[(size_t)k * ld + k] * Fr[(size_t)k * ld + k]
+                     + Fi[(size_t)k * ld + k] * Fi[(size_t)k * ld + k];
+        if (piv_loc && k + 1 < bs)
+        {
+            for (r = k + 1; r < bs; ++r)
+            {
+                double vr = Fr[(size_t)r * ld + k], vi = Fi[(size_t)r * ld + k];
+                double a2 = vr * vr + vi * vi;
+                if (a2 > pabs2) { pabs2 = a2; piv_r = r; }
+            }
+            piv_loc[k] = piv_r;
+            if (piv_r != k)
+            {
+                double *rkr = Fr + (size_t)k * ld, *rki = Fi + (size_t)k * ld;
+                double *rpr = Fr + (size_t)piv_r * ld, *rpi = Fi + (size_t)piv_r * ld;
+                for (_uint_t c = k0; c < k1; ++c)
+                {
+                    double tr = rkr[c]; rkr[c] = rpr[c]; rpr[c] = tr;
+                    double ti = rki[c]; rki[c] = rpi[c]; rpi[c] = ti;
+                }
+            }
+        }
+        else if (piv_loc) piv_loc[k] = k;
+
         const double * __restrict frk = Fr + (size_t)k * ld;
         const double * __restrict fik = Fi + (size_t)k * ld;
         double pr = frk[k], pi = fik[k];
-        double pabs2 = pr * pr + pi * pi;
+        pabs2 = pr * pr + pi * pi;
         if (nics_is_bad_double(pr) || nics_is_bad_double(pi))
         { *sing_row = ctx->row_perm[sn->s0 + k]; return NICS_ERR_ABNORMAL_VAL; }
         if (pabs2 == 0.0)
@@ -1245,7 +1297,7 @@ static int cmf_factor_panel_cols_avx512(
                 double vr = mr[k], vi = mi[k];
                 double lr = vr * inv_r - vi * inv_i;
                 double li = vr * inv_i + vi * inv_r;
-                if (check_stab && (lr * lr + li * li) > 1e8)
+                if (check_stab && r >= bs && (lr * lr + li * li) > 1e8)
                 { *sing_row = ctx->row_perm[sn->s0 + r]; return NICS_ERR_NUM_SINGULAR; }
                 mr[k] = lr; mi[k] = li;
             }
@@ -1262,7 +1314,7 @@ static int cmf_factor_panel_cols_avx512(
                 double vr = mr[k], vi = mi[k];
                 double lr = vr * inv_r - vi * inv_i;
                 double li = vr * inv_i + vi * inv_r;
-                if (check_stab && (lr * lr + li * li) > 1e8)
+                if (check_stab && r >= bs && (lr * lr + li * li) > 1e8)
                 { *sing_row = ctx->row_perm[sn->s0 + r]; return NICS_ERR_NUM_SINGULAR; }
                 mr[k] = lr; mi[k] = li;
                 if (lr != 0.0 || li != 0.0)
@@ -1289,7 +1341,7 @@ static int cmf_factor_panel_cols_avx512(
                 double vr = mr[k], vi = mi[k];
                 double lr = vr * inv_r - vi * inv_i;
                 double li = vr * inv_i + vi * inv_r;
-                if (check_stab && (lr * lr + li * li) > 1e8)
+                if (check_stab && r >= bs && (lr * lr + li * li) > 1e8)
                 { *sing_row = ctx->row_perm[sn->s0 + r]; return NICS_ERR_NUM_SINGULAR; }
                 mr[k] = lr; mi[k] = li;
                 if (lr != 0.0 || li != 0.0)
@@ -1323,7 +1375,7 @@ static int cmf_factor_panel_cols_avx512(
                 double vr = mr[k], vi = mi[k];
                 double lr = vr * inv_r - vi * inv_i;
                 double li = vr * inv_i + vi * inv_r;
-                if (check_stab && (lr * lr + li * li) > 1e8)
+                if (check_stab && r >= bs && (lr * lr + li * li) > 1e8)
                 { *sing_row = ctx->row_perm[sn->s0 + r]; return NICS_ERR_NUM_SINGULAR; }
                 mr[k] = lr; mi[k] = li;
                 if (lr != 0.0 || li != 0.0)
@@ -1361,40 +1413,49 @@ static int cmf_factor_panel_cols_avx512(
 static int cmf_factor_panel_cols(
     NicsLUContext *ctx, const NicsCMFSN *sn,
     double *Fr, double *Fi, _uint_t k0, _uint_t k1,
-    int check_stab, _uint_t *sing_row)
+    _uint_t *piv_loc, int check_stab, _uint_t *sing_row)
 {
-    _uint_t F = sn->bs + sn->m, ld = sn->f_ld;
+    _uint_t bs = sn->bs, F = bs + sn->m, ld = sn->f_ld;
     double *diag_inv = ctx->diag_inv;
     _uint_t k, r, c;
 
 #ifdef NICS_CMF_CAN_AVX512
     if (cmf_use_avx512f() && (k1 - k0) <= 32U)
-        return cmf_factor_panel_cols_avx512(ctx, sn, Fr, Fi, k0, k1, check_stab, sing_row);
+        return cmf_factor_panel_cols_avx512(ctx, sn, Fr, Fi, k0, k1, piv_loc, check_stab, sing_row);
 #endif
 
+    /* Right-looking panel LU with in-front partial pivoting inside [k .. bs) */
     for (k = k0; k < k1; ++k)
     {
-        /* Apply previous cols [k0 .. k-1] of this narrow panel to row k inside [k .. k1-1] */
-        double *frk = Fr + (size_t)k * ld;
-        double *fik = Fi + (size_t)k * ld;
-        for (_uint_t p = k0; p < k; ++p)
+        _uint_t piv_r = k;
+        double pabs2 = Fr[(size_t)k * ld + k] * Fr[(size_t)k * ld + k]
+                     + Fi[(size_t)k * ld + k] * Fi[(size_t)k * ld + k];
+        if (piv_loc && k + 1 < bs)
         {
-            double lr = frk[p], li = fik[p];
-            if (lr != 0.0 || li != 0.0)
+            for (r = k + 1; r < bs; ++r)
             {
-                const double *pr = Fr + (size_t)p * ld;
-                const double *pi = Fi + (size_t)p * ld;
-                for (c = k; c < k1; ++c)
+                double vr = Fr[(size_t)r * ld + k], vi = Fi[(size_t)r * ld + k];
+                double a2 = vr * vr + vi * vi;
+                if (a2 > pabs2) { pabs2 = a2; piv_r = r; }
+            }
+            piv_loc[k] = piv_r;
+            if (piv_r != k)
+            {
+                double *rkr = Fr + (size_t)k * ld, *rki = Fi + (size_t)k * ld;
+                double *rpr = Fr + (size_t)piv_r * ld, *rpi = Fi + (size_t)piv_r * ld;
+                for (c = k0; c < k1; ++c)
                 {
-                    double ur = pr[c], ui = pi[c];
-                    frk[c] -= (lr * ur - li * ui);
-                    fik[c] -= (lr * ui + li * ur);
+                    double tr = rkr[c]; rkr[c] = rpr[c]; rpr[c] = tr;
+                    double ti = rki[c]; rki[c] = rpi[c]; rpi[c] = ti;
                 }
             }
         }
+        else if (piv_loc) piv_loc[k] = k;
 
+        double *frk = Fr + (size_t)k * ld;
+        double *fik = Fi + (size_t)k * ld;
         double pr = frk[k], pi = fik[k];
-        double pabs2 = pr * pr + pi * pi;
+        pabs2 = pr * pr + pi * pi;
         if (nics_is_bad_double(pr) || nics_is_bad_double(pi))
         { *sing_row = ctx->row_perm[sn->s0 + k]; return NICS_ERR_ABNORMAL_VAL; }
         if (pabs2 == 0.0)
@@ -1407,23 +1468,22 @@ static int cmf_factor_panel_cols(
         for (r = k + 1; r < F; ++r)
         {
             double *mr = Fr + (size_t)r * ld, *mi = Fi + (size_t)r * ld;
-            for (_uint_t p = k0; p < k; ++p)
-            {
-                double lr = mr[p], li = mi[p];
-                if (lr != 0.0 || li != 0.0)
-                {
-                    double ur = Fr[(size_t)p * ld + k], ui = Fi[(size_t)p * ld + k];
-                    mr[k] -= (lr * ur - li * ui);
-                    mi[k] -= (lr * ui + li * ur);
-                }
-            }
             double vr = mr[k], vi = mi[k];
             double lr = vr * inv_r - vi * inv_i;
             double li = vr * inv_i + vi * inv_r;
-            if (check_stab && (lr * lr + li * li) > 1e8)
+            if (check_stab && r >= bs && (lr * lr + li * li) > 1e8)
             { *sing_row = ctx->row_perm[sn->s0 + r]; return NICS_ERR_NUM_SINGULAR; }
             mr[k] = lr;
             mi[k] = li;
+            if (lr != 0.0 || li != 0.0)
+            {
+                for (c = k + 1; c < k1; ++c)
+                {
+                    double ur = frk[c], ui = fik[c];
+                    mr[c] -= (lr * ur - li * ui);
+                    mi[c] -= (lr * ui + li * ur);
+                }
+            }
         }
     }
     return NICS_OK;
@@ -1494,13 +1554,19 @@ static int cmf_factor_front_serial(
 
     cmf_scatter_and_assemble(p, sn, Fr, Fi, ax, child_cbs);
 
+    _uint_t *piv_loc = p->piv_all ? (p->piv_all + sn->s0) : NULL;
     for (k0 = 0; k0 < bs; k0 += PB)
     {
         _uint_t k1 = k0 + PB;
         int ret;
         if (k1 > bs) k1 = bs;
-        ret = cmf_factor_panel_cols(ctx, sn, Fr, Fi, k0, k1, check_stab, sing_row);
+        ret = cmf_factor_panel_cols(ctx, sn, Fr, Fi, k0, k1, piv_loc, check_stab, sing_row);
         if (ret != NICS_OK) return ret;
+        if (piv_loc)
+        {
+            cmf_zlaswp_cols(Fr, Fi, ld, piv_loc, k0, k1, 0, k0);
+            cmf_zlaswp_cols(Fr, Fi, ld, piv_loc, k0, k1, k1, F);
+        }
         cmf_ztrsm_u(Fr, Fi, ld, k0, k1 - k0, k1, F);
         if (check_stab)
         {
@@ -1581,27 +1647,7 @@ static int cmf_run_subtree(
 
 static void cmf_barrier(NicsCMFPlan *p, int nth)
 {
-    int gen = __atomic_load_n(&p->par_bar_gen, __ATOMIC_RELAXED);
-    int arrived = __atomic_add_fetch(&p->par_bar_cnt, 1, __ATOMIC_ACQ_REL);
-    if (arrived == nth)
-    {
-        __atomic_store_n(&p->par_bar_cnt, 0, __ATOMIC_RELEASE);
-        __atomic_add_fetch(&p->par_bar_gen, 1, __ATOMIC_RELEASE);
-    }
-    else
-    {
-        int spins = 0;
-        while (__atomic_load_n(&p->par_bar_gen, __ATOMIC_ACQUIRE) == gen)
-        {
-            if (++spins < 65536)
-            {
-#if defined(__x86_64__) || defined(_M_X64)
-                __asm__ __volatile__("pause");
-#endif
-            }
-            else { sched_yield(); spins = 0; }
-        }
-    }
+    nics_fast_barrier_wait(&p->par_bar_cnt, &p->par_bar_gen, &p->par_bar_waiters, nth);
 }
 
 void nics_mf_worker_complex_entry(NicsLUContext *ctx, int tid)
@@ -1664,7 +1710,8 @@ void nics_mf_worker_complex_entry(NicsLUContext *ctx, int tid)
         cmf_barrier(p, nth);
         if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
 
-        if (F < 96 || nth <= 1)
+        _uint_t *piv_loc = p->piv_all ? (p->piv_all + sn->s0) : NULL;
+        if (F < 256U || nth <= 1)
         {
             if (tid == 0)
             {
@@ -1672,8 +1719,13 @@ void nics_mf_worker_complex_entry(NicsLUContext *ctx, int tid)
                 for (k0 = 0; k0 < bs; k0 += PB)
                 {
                     _uint_t k1 = (k0 + PB > bs) ? bs : (k0 + PB);
-                    int ret = cmf_factor_panel_cols(ctx, sn, Fr, Fi, k0, k1, check_stab, &sr);
+                    int ret = cmf_factor_panel_cols(ctx, sn, Fr, Fi, k0, k1, piv_loc, check_stab, &sr);
                     if (ret != NICS_OK) { p->par_sing_row = sr; __atomic_store_n(&p->par_err, ret, __ATOMIC_RELEASE); break; }
+                    if (piv_loc)
+                    {
+                        cmf_zlaswp_cols(Fr, Fi, ld, piv_loc, k0, k1, 0, k0);
+                        cmf_zlaswp_cols(Fr, Fi, ld, piv_loc, k0, k1, k1, F);
+                    }
                     cmf_ztrsm_u(Fr, Fi, ld, k0, k1 - k0, k1, F);
                     if (check_stab)
                     {
@@ -1701,48 +1753,73 @@ void nics_mf_worker_complex_entry(NicsLUContext *ctx, int tid)
             if (tid == 0)
             {
                 _uint_t sr = 0;
-                int ret = cmf_factor_panel_cols(ctx, sn, Fr, Fi, k0, k1, check_stab, &sr);
+                int ret = cmf_factor_panel_cols(ctx, sn, Fr, Fi, k0, k1, piv_loc, check_stab, &sr);
                 if (ret != NICS_OK) { p->par_sing_row = sr; __atomic_store_n(&p->par_err, ret, __ATOMIC_RELEASE); }
-                __atomic_store_n(&p->par_tile_next, k1, __ATOMIC_RELAXED);
             }
             cmf_barrier(p, nth);
             if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
 
-            /* Parallel ZTRSM across trailing columns [k1 .. F) */
-            for (;;)
+            /* Static parallel fused right-ZLASWP + ZTRSM + per-tile U stability check across [k1 .. F) */
+            if (k1 < F)
             {
-                _uint_t c0 = __atomic_fetch_add(&p->par_tile_next, 32U, __ATOMIC_ACQ_REL);
-                _uint_t c1;
-                if (c0 >= F) break;
-                c1 = c0 + 32U; if (c1 > F) c1 = F;
-                cmf_ztrsm_u(Fr, Fi, ld, k0, kb, c0, c1);
-            }
-            cmf_barrier(p, nth);
-
-            if (tid == 0)
-            {
-                if (check_stab)
+                _uint_t ncol = F - k1;
+                _uint_t c0 = k1 + (((_uint_t)tid * ncol) / (_uint_t)nth);
+                _uint_t c1 = k1 + (((_uint_t)(tid + 1) * ncol) / (_uint_t)nth);
+                if (c0 < c1)
                 {
-                    _uint_t sr = 0;
-                    int ret = cmf_check_u_row_stab(ctx, sn, Fr, Fi, k0, k1, &sr);
-                    if (ret != NICS_OK) { p->par_sing_row = sr; __atomic_store_n(&p->par_err, ret, __ATOMIC_RELEASE); }
+                    if (piv_loc) cmf_zlaswp_cols(Fr, Fi, ld, piv_loc, k0, k1, c0, c1);
+                    cmf_ztrsm_u(Fr, Fi, ld, k0, kb, c0, c1);
+                    if (check_stab)
+                    {
+                        for (_uint_t kk = k0; kk < k1; ++kk)
+                        {
+                            double pabs = nics_cabs(Fr[(size_t)kk * ld + kk], Fi[(size_t)kk * ld + kk]);
+                            double thr = pabs * 1e12;
+                            const double *frk = Fr + (size_t)kk * ld, *fik = Fi + (size_t)kk * ld;
+                            for (_uint_t cc = c0; cc < c1; ++cc)
+                            {
+                                if (nics_cabs(frk[cc], fik[cc]) > thr)
+                                {
+                                    p->par_sing_row = ctx->row_perm[sn->s0 + kk];
+                                    __atomic_store_n(&p->par_err, NICS_ERR_NUM_SINGULAR, __ATOMIC_RELEASE);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
-                __atomic_store_n(&p->par_tile_next, k1, __ATOMIC_RELAXED);
             }
             cmf_barrier(p, nth);
             if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
 
-            /* Parallel ZGEMM across trailing rows [k1 .. F) */
-            for (;;)
+            /* Static parallel ZGEMM across trailing rows [k1 .. F) in multiples of 4 */
+            if (k1 < F)
             {
-                _uint_t r0 = __atomic_fetch_add(&p->par_tile_next, 16U, __ATOMIC_ACQ_REL);
-                _uint_t r1;
-                if (r0 >= F) break;
-                r1 = r0 + 16U; if (r1 > F) r1 = F;
-                cmf_zgemm_sub(Fr + (size_t)k1 * ld + k1, Fi + (size_t)k1 * ld + k1, ld,
-                              Fr + (size_t)k1 * ld + k0, Fi + (size_t)k1 * ld + k0, ld,
-                              Fr + (size_t)k0 * ld + k1, Fi + (size_t)k0 * ld + k1, ld,
-                              r0 - k1, r1 - k1, 0, F - k1, kb);
+                _uint_t nrow = F - k1;
+                _uint_t nblk = (nrow + 3U) >> 2;
+                _uint_t r0 = (((_uint_t)tid * nblk) / (_uint_t)nth) << 2;
+                _uint_t r1 = (((_uint_t)(tid + 1) * nblk) / (_uint_t)nth) << 2;
+                if (r0 > nrow) r0 = nrow;
+                if (r1 > nrow) r1 = nrow;
+                if (r0 < r1)
+                {
+                    cmf_zgemm_sub(Fr + (size_t)k1 * ld + k1, Fi + (size_t)k1 * ld + k1, ld,
+                                  Fr + (size_t)k1 * ld + k0, Fi + (size_t)k1 * ld + k0, ld,
+                                  Fr + (size_t)k0 * ld + k1, Fi + (size_t)k0 * ld + k1, ld,
+                                  r0, r1, 0, F - k1, kb);
+                }
+            }
+            cmf_barrier(p, nth);
+        }
+
+        /* Single parallel deferred left-ZLASWP pass across panel blocks [c0 .. c1) */
+        if (piv_loc && bs > PB)
+        {
+            _uint_t npan = (bs + PB - 1U) / PB;
+            for (_uint_t pi = (_uint_t)tid; pi + 1 < npan; pi += (_uint_t)nth)
+            {
+                _uint_t c0 = pi * PB, c1 = c0 + PB;
+                cmf_zlaswp_cols(Fr, Fi, ld, piv_loc, c1, bs, c0, c1);
             }
             cmf_barrier(p, nth);
         }
@@ -1811,6 +1888,7 @@ int nics_mf_factor_complex_parallel(NicsLUContext *ctx, const _double_t *ax, int
     p->par_sub_next = 0;
     p->par_bar_cnt = 0;
     p->par_bar_gen = 0;
+    p->par_bar_waiters = 0;
     p->par_err = NICS_OK;
     p->par_sing_row = 0;
 
@@ -1866,7 +1944,8 @@ static inline void cmf_zdot_avx512(
 #endif
 
 static void cmf_solve_front_fwd(
-    const NicsCMFSN *sn, double * __restrict yr, double * __restrict yi,
+    const NicsCMFSN *sn, const _uint_t *piv_loc,
+    double * __restrict yr, double * __restrict yi,
     const _int_t *sp_map, double * __restrict sp_ar, double * __restrict sp_ai)
 {
     _uint_t bs = sn->bs, m = sn->m, s0 = sn->s0, r, c, i;
@@ -1875,6 +1954,19 @@ static void cmf_solve_front_fwd(
 #ifdef NICS_CMF_CAN_AVX512
     int use512 = cmf_use_avx512f();
 #endif
+
+    if (piv_loc && bs >= 2U)
+    {
+        for (r = 0; r < bs; ++r)
+        {
+            _uint_t pr = piv_loc[r];
+            if (pr != r)
+            {
+                double tr = yr[s0 + r]; yr[s0 + r] = yr[s0 + pr]; yr[s0 + pr] = tr;
+                double ti = yi[s0 + r]; yi[s0 + r] = yi[s0 + pr]; yi[s0 + pr] = ti;
+            }
+        }
+    }
 
     for (r = 1; r < bs; ++r)
     {
@@ -2048,7 +2140,10 @@ void nics_mf_solve_complex_worker_entry(NicsLUContext *ctx, int tid)
         if (idx >= p->n_subtrees) break;
         _uint_t ss = p->sub_sn_off[idx], se = p->sub_sn_off[idx + 1];
         for (_uint_t q = ss; q < se; ++q)
-            cmf_solve_front_fwd(&p->sns[p->sub_sns[q]], yr, yi, p->spine_map, sp_ar, sp_ai);
+        {
+            const NicsCMFSN *sn = &p->sns[p->sub_sns[q]];
+            cmf_solve_front_fwd(sn, p->piv_all ? (p->piv_all + sn->s0) : NULL, yr, yi, p->spine_map, sp_ar, sp_ai);
+        }
     }
 
     cmf_barrier(p, nth);
@@ -2067,7 +2162,10 @@ void nics_mf_solve_complex_worker_entry(NicsLUContext *ctx, int tid)
             }
         }
         for (_uint_t s = 0; s < p->n_spine; ++s)
-            cmf_solve_front_fwd(&p->sns[p->spine_list[s]], yr, yi, NULL, NULL, NULL);
+        {
+            const NicsCMFSN *sn = &p->sns[p->spine_list[s]];
+            cmf_solve_front_fwd(sn, p->piv_all ? (p->piv_all + sn->s0) : NULL, yr, yi, NULL, NULL, NULL);
+        }
         for (_uint_t s = p->n_spine; s > 0; --s)
             cmf_solve_front_bwd(&p->sns[p->spine_list[s - 1]], ctx->diag_inv, yr, yi, tmpr, tmpi);
         __atomic_store_n(&p->par_sub_next, 0, __ATOMIC_RELEASE);
@@ -2127,7 +2225,10 @@ int nics_mf_solve_complex(NicsLUContext *ctx, const _double_t *b, _double_t *x, 
                 yr[k] -= sr; yi[k] -= si;
             }
             for (s = fs; s < fe; ++s)
-                cmf_solve_front_fwd(&p->sns[s], yr, yi, NULL, NULL, NULL);
+            {
+                const NicsCMFSN *sn = &p->sns[s];
+                cmf_solve_front_fwd(sn, p->piv_all ? (p->piv_all + sn->s0) : NULL, yr, yi, NULL, NULL, NULL);
+            }
             for (s = fe; s > fs; --s)
                 cmf_solve_front_bwd(&p->sns[s - 1], ctx->diag_inv, yr, yi, p->solve_tmpr, p->solve_tmpi);
         }
@@ -2142,12 +2243,16 @@ int nics_mf_solve_complex(NicsLUContext *ctx, const _double_t *b, _double_t *x, 
         p->par_sub_next = 0;
         p->par_bar_cnt = 0;
         p->par_bar_gen = 0;
+        p->par_bar_waiters = 0;
         nics_parallel_dispatch(ctx, NICS_JOB_MF_SOLVE_CPLX);
     }
     else
     {
         for (s = 0; s < p->nsn; ++s)
-            cmf_solve_front_fwd(&p->sns[s], yr, yi, NULL, NULL, NULL);
+        {
+            const NicsCMFSN *sn = &p->sns[s];
+            cmf_solve_front_fwd(sn, p->piv_all ? (p->piv_all + sn->s0) : NULL, yr, yi, NULL, NULL, NULL);
+        }
         for (s = p->nsn; s > 0; --s)
             cmf_solve_front_bwd(&p->sns[s - 1], ctx->diag_inv, yr, yi, p->solve_tmpr, p->solve_tmpi);
     }

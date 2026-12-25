@@ -681,87 +681,6 @@ static void sn_apply_panel_avx512(
     }
 }
 
-__attribute__((target("avx512f,fma")))
-static void sn_apply_w_avx512(
-    double * __restrict w,
-    const _uint_t * __restrict cols,
-    const double * __restrict u_panel,
-    _uint_t stride,
-    _uint_t m,
-    const _uint_t * __restrict rows_b,
-    const double * __restrict lvals_b,
-    _uint_t nb)
-{
-    _uint_t q = 0, b;
-    for (; q + 31 < m; q += 32)
-    {
-        __m256i idx0 = _mm256_loadu_si256((const __m256i *)(cols + q));
-        __m256i idx1 = _mm256_loadu_si256((const __m256i *)(cols + q + 8));
-        __m256i idx2 = _mm256_loadu_si256((const __m256i *)(cols + q + 16));
-        __m256i idx3 = _mm256_loadu_si256((const __m256i *)(cols + q + 24));
-        __m512d t0 = _mm512_i32gather_pd(idx0, w, 8);
-        __m512d t1 = _mm512_i32gather_pd(idx1, w, 8);
-        __m512d t2 = _mm512_i32gather_pd(idx2, w, 8);
-        __m512d t3 = _mm512_i32gather_pd(idx3, w, 8);
-        b = 0;
-        for (; b + 3 < nb; b += 4)
-        {
-            __m512d l0 = _mm512_set1_pd(lvals_b[b]);
-            __m512d l1 = _mm512_set1_pd(lvals_b[b + 1]);
-            __m512d l2 = _mm512_set1_pd(lvals_b[b + 2]);
-            __m512d l3 = _mm512_set1_pd(lvals_b[b + 3]);
-            const double *u0 = u_panel + (size_t)rows_b[b]     * stride + q;
-            const double *u1 = u_panel + (size_t)rows_b[b + 1] * stride + q;
-            const double *u2 = u_panel + (size_t)rows_b[b + 2] * stride + q;
-            const double *u3 = u_panel + (size_t)rows_b[b + 3] * stride + q;
-            t0 = _mm512_fnmadd_pd(l0, _mm512_loadu_pd(u0),      t0);
-            t1 = _mm512_fnmadd_pd(l0, _mm512_loadu_pd(u0 + 8),  t1);
-            t2 = _mm512_fnmadd_pd(l0, _mm512_loadu_pd(u0 + 16), t2);
-            t3 = _mm512_fnmadd_pd(l0, _mm512_loadu_pd(u0 + 24), t3);
-            t0 = _mm512_fnmadd_pd(l1, _mm512_loadu_pd(u1),      t0);
-            t1 = _mm512_fnmadd_pd(l1, _mm512_loadu_pd(u1 + 8),  t1);
-            t2 = _mm512_fnmadd_pd(l1, _mm512_loadu_pd(u1 + 16), t2);
-            t3 = _mm512_fnmadd_pd(l1, _mm512_loadu_pd(u1 + 24), t3);
-            t0 = _mm512_fnmadd_pd(l2, _mm512_loadu_pd(u2),      t0);
-            t1 = _mm512_fnmadd_pd(l2, _mm512_loadu_pd(u2 + 8),  t1);
-            t2 = _mm512_fnmadd_pd(l2, _mm512_loadu_pd(u2 + 16), t2);
-            t3 = _mm512_fnmadd_pd(l2, _mm512_loadu_pd(u2 + 24), t3);
-            t0 = _mm512_fnmadd_pd(l3, _mm512_loadu_pd(u3),      t0);
-            t1 = _mm512_fnmadd_pd(l3, _mm512_loadu_pd(u3 + 8),  t1);
-            t2 = _mm512_fnmadd_pd(l3, _mm512_loadu_pd(u3 + 16), t2);
-            t3 = _mm512_fnmadd_pd(l3, _mm512_loadu_pd(u3 + 24), t3);
-        }
-        for (; b < nb; ++b)
-        {
-            __m512d lb = _mm512_set1_pd(lvals_b[b]);
-            const double *ub = u_panel + (size_t)rows_b[b] * stride + q;
-            t0 = _mm512_fnmadd_pd(lb, _mm512_loadu_pd(ub),      t0);
-            t1 = _mm512_fnmadd_pd(lb, _mm512_loadu_pd(ub + 8),  t1);
-            t2 = _mm512_fnmadd_pd(lb, _mm512_loadu_pd(ub + 16), t2);
-            t3 = _mm512_fnmadd_pd(lb, _mm512_loadu_pd(ub + 24), t3);
-        }
-        _mm512_i32scatter_pd(w, idx0, t0, 8);
-        _mm512_i32scatter_pd(w, idx1, t1, 8);
-        _mm512_i32scatter_pd(w, idx2, t2, 8);
-        _mm512_i32scatter_pd(w, idx3, t3, 8);
-    }
-    for (; q + 7 < m; q += 8)
-    {
-        __m256i idx0 = _mm256_loadu_si256((const __m256i *)(cols + q));
-        __m512d t0 = _mm512_i32gather_pd(idx0, w, 8);
-        for (b = 0; b < nb; ++b)
-            t0 = _mm512_fnmadd_pd(_mm512_set1_pd(lvals_b[b]),
-                                  _mm512_loadu_pd(u_panel + (size_t)rows_b[b] * stride + q), t0);
-        _mm512_i32scatter_pd(w, idx0, t0, 8);
-    }
-    for (; q < m; ++q)
-    {
-        double v = w[cols[q]];
-        for (b = 0; b < nb; ++b)
-            v -= lvals_b[b] * u_panel[(size_t)rows_b[b] * stride + q];
-        w[cols[q]] = v;
-    }
-}
 #endif
 
 static inline void sn_apply_panel(
@@ -1517,14 +1436,6 @@ int nics_refactorize_real_row(
             if (nb > 0 && m > 0)
             {
                 const _uint_t * __restrict cols = sn->cols;
-#ifdef NICS_REAL_CAN_AVX512
-                if (sizeof(_uint_t) == 4 && ctx->n <= (_uint_t)0x7FFFFFFFU &&
-                    m >= 8U && nb >= 2U && real_use_avx512f())
-                {
-                    sn_apply_w_avx512(w, cols, sn->u_panel, stride, m, rows_b, lvals_b, nb);
-                }
-                else
-#endif
                 if (nb == 1)
                 {
                     const double * __restrict u0 = sn->u_panel + (size_t)rows_b[0] * stride;

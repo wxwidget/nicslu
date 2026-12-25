@@ -997,6 +997,22 @@ int NicsLU_Factorize(INicsLU inst, const _double_t ax[], int threads)
         ctx->mf_dirty = 0;
     }
 
+    /* Ultra-fast Path 0.5: Two-Phase Sparse-Prefix + Dense Trailing Schur Complement LU */
+    if (!ctx->static_piv_failed && ctx->has_sym_lu && ctx->tail_dense_valid &&
+        ctx->cfg[12] == 0.0 && ctx->cfg[18] <= 0.0)
+    {
+        double saved_stat15 = ctx->stat[15];
+        ret = nics_td_factor(ctx, csr_ax, use_t);
+        if (ret == NICS_OK)
+        {
+            ctx->mf_dirty = 0;
+            ctx->stat[15] = saved_stat15;
+            goto FACTOR_DONE;
+        }
+        ctx->tail_dense_valid = 0;
+        ctx->tail_dense_dirty = 0;
+    }
+
     /* Fast Path: real or complex matrix with pre-built static symbolic LU + AVX2+FMA supernodes!
      * Verifies pivot stability (|piv| >= 1e-12 * max) at every step; falls back
      * seamlessly to full Gilbert-Peierls partial pivoting if any pivot is small. */
@@ -1128,6 +1144,20 @@ int NicsLU_ReFactorize(INicsLU inst, const _double_t ax[], int threads)
             return NICS_OK;
         }
         ctx->mf_dirty = 0;
+        return ret;
+    }
+
+    if (ctx->tail_dense_valid && ctx->cfg[12] == 0.0 && ctx->cfg[18] <= 0.0)
+    {
+        ret = nics_td_factor(ctx, csr_ax, use_t);
+        if (ret == NICS_OK)
+        {
+            if (ctx->btf_active && ctx->btf_has_f) nics_btf_update_f_values(ctx, csr_ax);
+            ctx->mf_dirty = 0;
+            if (ctx->cfg[0] != 0.0) ctx->stat[1] = nics_now_sec() - t0;
+            return NICS_OK;
+        }
+        ctx->tail_dense_dirty = 0;
         return ret;
     }
 

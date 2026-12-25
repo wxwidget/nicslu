@@ -68,6 +68,12 @@ static void run_worker_job(NicsThreadWork *ws, NicsJobType job)
         return;
     }
 
+    if (job == NICS_JOB_TAIL_DENSE)
+    {
+        nics_td_worker_entry(ctx, ws);
+        return;
+    }
+
     /* Factorization / Refactorization */
     {
         int is_cplx = (job == NICS_JOB_FACTOR_COMPLEX || job == NICS_JOB_REFACTOR_COMPLEX);
