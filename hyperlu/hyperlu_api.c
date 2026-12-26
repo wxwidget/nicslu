@@ -1188,7 +1188,7 @@ int NicsLU_ReFactorize(INicsLU inst, const _double_t ax[], int threads)
         return ret;
     }
 
-    if (use_t == 1 && !ctx->is_complex && !ctx->mf_valid && !ctx->tail_dense_valid &&
+    if (use_t == 1 && !ctx->mf_valid && !ctx->tail_dense_valid &&
         ctx->use_flat_lu && ctx->cfg[12] == 0.0 && ctx->cfg[18] <= 0.0)
     {
         if (ctx->cdt_csr_state == 0)

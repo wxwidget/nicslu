@@ -57,7 +57,7 @@ static inline void nics_fast_barrier_wait(volatile int *cnt, volatile int *gen, 
         __atomic_store_n(cnt, 0, __ATOMIC_RELAXED);
         __atomic_add_fetch(gen, 1, __ATOMIC_SEQ_CST);
 #if defined(__linux__)
-        if (__atomic_exchange_n(waiters, 0, __ATOMIC_SEQ_CST))
+        if (__atomic_load_n(waiters, __ATOMIC_SEQ_CST) > 0)
             nics_futex_wake_all(gen);
 #endif
     }
@@ -75,9 +75,10 @@ static inline void nics_fast_barrier_wait(volatile int *cnt, volatile int *gen, 
             else
             {
 #if defined(__linux__)
-                __atomic_store_n(waiters, 1, __ATOMIC_SEQ_CST);
+                __atomic_fetch_add(waiters, 1, __ATOMIC_SEQ_CST);
                 if (__atomic_load_n(gen, __ATOMIC_SEQ_CST) == g)
                     nics_futex_wait_eq(gen, g);
+                __atomic_fetch_sub(waiters, 1, __ATOMIC_RELAXED);
 #else
                 sched_yield();
                 spins = 0;
@@ -479,6 +480,7 @@ typedef struct NicsLUContext
     /* Compiled direct-address local-row refactor tape (hyperlu_et_csr.c) */
     void            *cdt_csr;
     int              cdt_csr_state; /* 0 = unbuilt, 1 = valid, -1 = ineligible/failed */
+    _Alignas(64) int par_barrier_waiters;
 } NicsLUContext;
 
 /* Inline helpers */

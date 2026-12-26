@@ -990,7 +990,7 @@ void nics_td_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws)
                 __atomic_store_n(&td->bar_cnt, 0, __ATOMIC_RELAXED);
                 __atomic_add_fetch(&td->bar_gen, 1, __ATOMIC_SEQ_CST);
 #if defined(__linux__)
-                if (__atomic_exchange_n(&td->bar_waiters, 0, __ATOMIC_SEQ_CST))
+                if (__atomic_load_n(&td->bar_waiters, __ATOMIC_SEQ_CST) > 0)
                     nics_futex_wake_all(&td->bar_gen);
 #endif
             }
@@ -999,7 +999,7 @@ void nics_td_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws)
                 int spins = 0;
                 while (__atomic_load_n(&td->bar_gen, __ATOMIC_ACQUIRE) == gen)
                 {
-                    if (++spins < 128)
+                    if (++spins < 512)
                     {
 #if defined(__x86_64__) || defined(_M_X64)
                         __asm__ __volatile__("pause");
@@ -1008,9 +1008,10 @@ void nics_td_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws)
                     else
                     {
 #if defined(__linux__)
-                        __atomic_store_n(&td->bar_waiters, 1, __ATOMIC_SEQ_CST);
+                        __atomic_fetch_add(&td->bar_waiters, 1, __ATOMIC_SEQ_CST);
                         if (__atomic_load_n(&td->bar_gen, __ATOMIC_SEQ_CST) == gen)
                             nics_futex_wait_eq(&td->bar_gen, gen);
+                        __atomic_fetch_sub(&td->bar_waiters, 1, __ATOMIC_RELAXED);
 #else
                         sched_yield(); spins = 0;
 #endif

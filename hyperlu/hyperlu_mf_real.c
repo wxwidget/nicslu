@@ -2472,7 +2472,7 @@ int nics_mf_solve_real(NicsLUContext *ctx, const double *b, double *x, int trans
     _uint_t s;
 
     /* Parallel hybrid solve for large MF matrices (memory-bandwidth bound -> 2x-2.8x on 4 cores!) */
-    if (!trans && p->lu_pool_sz >= 600000ULL &&
+    if (!trans && p->lu_pool_sz >= 2000000ULL &&
         ctx->threads_created && ctx->pool_size > 1 && p->n_subtrees >= 2)
     {
         int nt = ctx->pool_size;
@@ -2511,33 +2511,47 @@ int nics_mf_solve_real(NicsLUContext *ctx, const double *b, double *x, int trans
             }
             for (r = 0; r < bs; ++r)
             {
-                double v = y[s0 + r];
                 const double *dr = D + (size_t)r * bld;
-                for (c = 0; c < r; ++c) v -= dr[c] * y[s0 + c];
-                y[s0 + r] = v;
+                if (r >= 16U)
+                {
+                    y[s0 + r] -= mf_dot_pd(dr, y + s0, r);
+                }
+                else
+                {
+                    double v = y[s0 + r];
+                    for (c = 0; c < r; ++c) v -= dr[c] * y[s0 + c];
+                    y[s0 + r] = v;
+                }
             }
             if (m > 0)
             {
                 for (i = 0; i < m; ++i)
                 {
                     const double *lr = L + (size_t)i * bld;
-                    double sum = 0.0;
-                    c = 0;
-#if defined(__AVX2__) && defined(__FMA__)
-                    if (bs >= 8)
+                    if (bs >= 16U)
                     {
-                        __m256d acc = _mm256_setzero_pd();
-                        for (; c + 3 < bs; c += 4)
-                            acc = _mm256_fmadd_pd(_mm256_loadu_pd(lr + c), _mm256_loadu_pd(y + s0 + c), acc);
-                        {
-                            double tmp[4];
-                            _mm256_storeu_pd(tmp, acc);
-                            sum = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
-                        }
+                        y[cols[i]] -= mf_dot_pd(lr, y + s0, bs);
                     }
+                    else
+                    {
+                        double sum = 0.0;
+                        c = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+                        if (bs >= 8)
+                        {
+                            __m256d acc = _mm256_setzero_pd();
+                            for (; c + 3 < bs; c += 4)
+                                acc = _mm256_fmadd_pd(_mm256_loadu_pd(lr + c), _mm256_loadu_pd(y + s0 + c), acc);
+                            {
+                                double tmp[4];
+                                _mm256_storeu_pd(tmp, acc);
+                                sum = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+                            }
+                        }
 #endif
-                    for (; c < bs; ++c) sum += lr[c] * y[s0 + c];
-                    y[cols[i]] -= sum;
+                        for (; c < bs; ++c) sum += lr[c] * y[s0 + c];
+                        y[cols[i]] -= sum;
+                    }
                 }
             }
         }

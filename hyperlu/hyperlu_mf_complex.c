@@ -2601,9 +2601,8 @@ static void cmf_dp_worker_entry(NicsLUContext *ctx, int tid)
             int ret = cmf_dp_extract_front(sn, Fr, Fi, bs_eff_loc, p->dp_bs_lim_cur, F, ld);
             if (ret != NICS_OK) __atomic_store_n(&p->par_err, ret, __ATOMIC_RELEASE);
         }
-        /* Next front's assemble+barrier synchronizes tid 0's extract; only sync on last front */
-        if (s + 1 == p->nsn)
-            cmf_barrier(p, nth);
+        /* Always synchronize before checking par_err or overwriting dp_*_cur in front s+1 */
+        cmf_barrier(p, nth);
         if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
     }
 }

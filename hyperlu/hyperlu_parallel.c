@@ -144,7 +144,7 @@ static void run_worker_job(NicsThreadWork *ws, NicsJobType job)
                 if (chunk < 1) chunk = 1;
                 if (chunk > 64) chunk = 64;
 
-                /* Race-free spin barrier: last arriving thread sets level state before release */
+                /* Deadlock-free hybrid spin-futex barrier: last arriving thread sets level state before release */
                 {
                     int target_gen = my_gen + 1;
                     if (__atomic_add_fetch(&ctx->par_barrier_cnt, 1, __ATOMIC_ACQ_REL) == n_act)
@@ -152,14 +152,18 @@ static void run_worker_job(NicsThreadWork *ws, NicsJobType job)
                         ctx->par_need_wait = 0;
                         __atomic_store_n(&ctx->par_lvl_next, ls, __ATOMIC_RELAXED);
                         __atomic_store_n(&ctx->par_barrier_cnt, 0, __ATOMIC_RELAXED);
-                        __atomic_store_n(&ctx->par_barrier_gen, target_gen, __ATOMIC_RELEASE);
+                        __atomic_store_n(&ctx->par_barrier_gen, target_gen, __ATOMIC_SEQ_CST);
+#if defined(__linux__)
+                        if (__atomic_load_n(&ctx->par_barrier_waiters, __ATOMIC_SEQ_CST) > 0)
+                            nics_futex_wake_all(&ctx->par_barrier_gen);
+#endif
                     }
                     else
                     {
                         int spins = 0;
                         while (__atomic_load_n(&ctx->par_barrier_gen, __ATOMIC_ACQUIRE) < target_gen)
                         {
-                            if (++spins < 256)
+                            if (++spins < 512)
                             {
 #if defined(__x86_64__) || defined(_M_X64)
                                 __asm__ __volatile__("pause");
@@ -167,8 +171,16 @@ static void run_worker_job(NicsThreadWork *ws, NicsJobType job)
                             }
                             else
                             {
+#if defined(__linux__)
+                                __atomic_fetch_add(&ctx->par_barrier_waiters, 1, __ATOMIC_SEQ_CST);
+                                int cur_g = __atomic_load_n(&ctx->par_barrier_gen, __ATOMIC_SEQ_CST);
+                                if (cur_g < target_gen)
+                                    nics_futex_wait_eq(&ctx->par_barrier_gen, cur_g);
+                                __atomic_fetch_sub(&ctx->par_barrier_waiters, 1, __ATOMIC_RELAXED);
+#else
                                 sched_yield();
                                 spins = 0;
+#endif
                             }
                         }
                     }
@@ -217,14 +229,18 @@ static void run_worker_job(NicsThreadWork *ws, NicsJobType job)
                         ctx->par_need_wait = 1;
                         __atomic_store_n(&ctx->par_next_row, pipe_start, __ATOMIC_RELAXED);
                         __atomic_store_n(&ctx->par_barrier_cnt, 0, __ATOMIC_RELAXED);
-                        __atomic_store_n(&ctx->par_barrier_gen, target_gen, __ATOMIC_RELEASE);
+                        __atomic_store_n(&ctx->par_barrier_gen, target_gen, __ATOMIC_SEQ_CST);
+#if defined(__linux__)
+                        if (__atomic_load_n(&ctx->par_barrier_waiters, __ATOMIC_SEQ_CST) > 0)
+                            nics_futex_wake_all(&ctx->par_barrier_gen);
+#endif
                     }
                     else
                     {
                         int spins = 0;
                         while (__atomic_load_n(&ctx->par_barrier_gen, __ATOMIC_ACQUIRE) < target_gen)
                         {
-                            if (++spins < 256)
+                            if (++spins < 512)
                             {
 #if defined(__x86_64__) || defined(_M_X64)
                                 __asm__ __volatile__("pause");
@@ -232,8 +248,16 @@ static void run_worker_job(NicsThreadWork *ws, NicsJobType job)
                             }
                             else
                             {
+#if defined(__linux__)
+                                __atomic_fetch_add(&ctx->par_barrier_waiters, 1, __ATOMIC_SEQ_CST);
+                                int cur_g = __atomic_load_n(&ctx->par_barrier_gen, __ATOMIC_SEQ_CST);
+                                if (cur_g < target_gen)
+                                    nics_futex_wait_eq(&ctx->par_barrier_gen, cur_g);
+                                __atomic_fetch_sub(&ctx->par_barrier_waiters, 1, __ATOMIC_RELAXED);
+#else
                                 sched_yield();
                                 spins = 0;
+#endif
                             }
                         }
                     }
@@ -498,6 +522,7 @@ int nics_parallel_dispatch(NicsLUContext *ctx, NicsJobType job)
     ctx->par_need_wait = 0;
     ctx->par_barrier_cnt = 0;
     ctx->par_barrier_gen = 0;
+    ctx->par_barrier_waiters = 0;
 
     pthread_mutex_lock(&ctx->job_mutex);
     ctx->workers_active = ctx->active_threads;

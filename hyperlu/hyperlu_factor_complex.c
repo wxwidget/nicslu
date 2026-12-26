@@ -1546,9 +1546,10 @@ int nics_refactorize_complex_row(
         }
 
         pr = wr[k]; pi = wi[k];
-        pabs = nics_cabs(pr, pi);
         {
-            double rmax = pabs;
+            double pabs2 = nics_cabs2(pr, pi);
+            double rmax2 = pabs2;
+            int need_hypot = (!isfinite(pabs2) || (pabs2 == 0.0 && (pr != 0.0 || pi != 0.0)));
 
         if (my_sid >= 0 && sns != NULL)
         {
@@ -1567,19 +1568,29 @@ int nics_refactorize_complex_row(
                 for (c = 1; c < tri_len; ++c)
                 {
                     double vr = wr[s0 + rk + c], vi = wi[s0 + rk + c];
-                    double av = nics_cabs(vr, vi);
+                    double av2 = nics_cabs2(vr, vi);
                     tr_r[rk + c] = vr; tr_i[rk + c] = vi;
-                    if (av > rmax) rmax = av;
+                    if (!isfinite(av2) || (av2 == 0.0 && (vr != 0.0 || vi != 0.0))) need_hypot = 1;
+                    if (av2 > rmax2) rmax2 = av2;
                 }
                 for (q = 0; q < m; ++q)
                 {
                     _uint_t cq = sn->cols[q];
                     double vr = wr[cq], vi = wi[cq];
-                    double av = nics_cabs(vr, vi);
+                    double av2 = nics_cabs2(vr, vi);
                     up_r[q] = vr; up_i[q] = vi;
-                    if (av > rmax) rmax = av;
+                    if (!isfinite(av2) || (av2 == 0.0 && (vr != 0.0 || vi != 0.0))) need_hypot = 1;
+                    if (av2 > rmax2) rmax2 = av2;
                 }
-                if (pabs < 1e-12 * rmax)
+                if (need_hypot)
+                {
+                    double pa = nics_cabs(pr, pi), rm = pa;
+                    for (c = 1; c < tri_len; ++c) { double av = nics_cabs(tr_r[rk + c], tr_i[rk + c]); if (av > rm) rm = av; }
+                    for (q = 0; q < m; ++q) { double av = nics_cabs(up_r[q], up_i[q]); if (av > rm) rm = av; }
+                    if (pa < 1e-12 * rm)
+                    { ws->singular_row = r_orig; ws->status = NICS_ERR_NUM_SINGULAR; return NICS_ERR_NUM_SINGULAR; }
+                }
+                else if (pabs2 < 1e-24 * rmax2)
                 { ws->singular_row = r_orig; ws->status = NICS_ERR_NUM_SINGULAR; return NICS_ERR_NUM_SINGULAR; }
             }
             else
@@ -1587,15 +1598,19 @@ int nics_refactorize_complex_row(
                 for (c = 1; c < tri_len; ++c) { tr_r[rk + c] = wr[s0 + rk + c]; tr_i[rk + c] = wi[s0 + rk + c]; }
                 for (q = 0; q < m; ++q) { _uint_t cq = sn->cols[q]; up_r[q] = wr[cq]; up_i[q] = wi[cq]; }
             }
-            if (pabs == 0.0 || (perturb_eps > 0.0 && pabs < perturb_eps))
+            if ((pr == 0.0 && pi == 0.0) || perturb_eps > 0.0)
             {
-                if (perturb_eps > 0.0)
+                pabs = nics_cabs(pr, pi);
+                if (pabs == 0.0 || (perturb_eps > 0.0 && pabs < perturb_eps))
                 {
-                    if (pabs > 0.0) { double sc = perturb_eps / pabs; pr *= sc; pi *= sc; }
-                    else { pr = perturb_eps; pi = 0.0; }
-                    ws->perturbed_pivots++;
+                    if (perturb_eps > 0.0)
+                    {
+                        if (pabs > 0.0) { double sc = perturb_eps / pabs; pr *= sc; pi *= sc; }
+                        else { pr = perturb_eps; pi = 0.0; }
+                        ws->perturbed_pivots++;
+                    }
+                    else { ws->singular_row = r_orig; ws->status = NICS_ERR_NUM_SINGULAR; return NICS_ERR_NUM_SINGULAR; }
                 }
-                else { ws->singular_row = r_orig; ws->status = NICS_ERR_NUM_SINGULAR; return NICS_ERR_NUM_SINGULAR; }
             }
             if (nics_is_bad_double(pr) || nics_is_bad_double(pi))
             { ws->singular_row = r_orig; ws->status = NICS_ERR_ABNORMAL_VAL; return NICS_ERR_ABNORMAL_VAL; }
@@ -1611,11 +1626,20 @@ int nics_refactorize_complex_row(
                 {
                     _uint_t col = u_ai[p];
                     double vr = wr[col], vi = wi[col];
-                    double av = nics_cabs(vr, vi);
+                    double av2 = nics_cabs2(vr, vi);
                     u_ax[2 * p] = vr; u_ax[2 * p + 1] = vi;
-                    if (av > rmax) rmax = av;
+                    if (!isfinite(av2) || (av2 == 0.0 && (vr != 0.0 || vi != 0.0))) need_hypot = 1;
+                    if (av2 > rmax2) rmax2 = av2;
                 }
-                if (pabs < 1e-12 * rmax)
+                if (need_hypot)
+                {
+                    double pa = nics_cabs(pr, pi), rm = pa;
+                    for (p = us + 1; p < ue; ++p)
+                    { double av = nics_cabs(u_ax[2 * p], u_ax[2 * p + 1]); if (av > rm) rm = av; }
+                    if (pa < 1e-12 * rm)
+                    { ws->singular_row = r_orig; ws->status = NICS_ERR_NUM_SINGULAR; return NICS_ERR_NUM_SINGULAR; }
+                }
+                else if (pabs2 < 1e-24 * rmax2)
                 { ws->singular_row = r_orig; ws->status = NICS_ERR_NUM_SINGULAR; return NICS_ERR_NUM_SINGULAR; }
             }
             else
@@ -1626,15 +1650,19 @@ int nics_refactorize_complex_row(
                     u_ax[2 * p] = wr[col]; u_ax[2 * p + 1] = wi[col];
                 }
             }
-            if (pabs == 0.0 || (perturb_eps > 0.0 && pabs < perturb_eps))
+            if ((pr == 0.0 && pi == 0.0) || perturb_eps > 0.0)
             {
-                if (perturb_eps > 0.0)
+                pabs = nics_cabs(pr, pi);
+                if (pabs == 0.0 || (perturb_eps > 0.0 && pabs < perturb_eps))
                 {
-                    if (pabs > 0.0) { double sc = perturb_eps / pabs; pr *= sc; pi *= sc; }
-                    else { pr = perturb_eps; pi = 0.0; }
-                    ws->perturbed_pivots++;
+                    if (perturb_eps > 0.0)
+                    {
+                        if (pabs > 0.0) { double sc = perturb_eps / pabs; pr *= sc; pi *= sc; }
+                        else { pr = perturb_eps; pi = 0.0; }
+                        ws->perturbed_pivots++;
+                    }
+                    else { ws->singular_row = r_orig; ws->status = NICS_ERR_NUM_SINGULAR; return NICS_ERR_NUM_SINGULAR; }
                 }
-                else { ws->singular_row = r_orig; ws->status = NICS_ERR_NUM_SINGULAR; return NICS_ERR_NUM_SINGULAR; }
             }
             if (nics_is_bad_double(pr) || nics_is_bad_double(pi))
             { ws->singular_row = r_orig; ws->status = NICS_ERR_ABNORMAL_VAL; return NICS_ERR_ABNORMAL_VAL; }
@@ -1666,13 +1694,211 @@ int nics_refactorize_complex_serial(NicsLUContext *ctx, const _double_t *ax)
     ctx->serial_ws.perturbed_pivots = 0;
     ctx->serial_ws.status = NICS_OK;
 
-    for (k = 0; k < n; ++k)
+    if (ctx->par_do_dyn_scale == 0 && ctx->par_perturb_eps == 0.0 && ctx->sn_count <= 32U)
     {
-        ret = nics_refactorize_complex_row(ctx, &ctx->serial_ws, ax, k);
-        if (ret != NICS_OK)
+        _double_t * __restrict wr = ctx->serial_ws.w_real;
+        _double_t * __restrict wi = ctx->serial_ws.w_imag;
+        const _uint_t * __restrict l_ap = ctx->lu_l_ap;
+        const _uint_t * __restrict l_ai = ctx->lu_l_ai;
+        _double_t * __restrict l_ax = ctx->lu_l_ax;
+        const _uint_t * __restrict u_ap = ctx->lu_u_ap;
+        const _uint_t * __restrict u_ai = ctx->lu_u_ai;
+        _double_t * __restrict u_ax = ctx->lu_u_ax;
+        _double_t * __restrict diag_inv = ctx->diag_inv;
+        const _uint_t * __restrict col_to_step = ctx->col_to_step;
+        const _uint_t * __restrict b_ap = ctx->b_ap;
+        const _uint_t * __restrict b_ai = ctx->b_ai;
+        const _uint_t * __restrict b_step = ctx->b_step;
+        const size_t  * __restrict b_map = ctx->b_map;
+        const _int_t  * __restrict row_to_sn = ctx->row_to_sn;
+        const _double_t * __restrict rscale = ctx->row_scale;
+        const _double_t * __restrict cscale = ctx->col_scale;
+        const _uint_t * __restrict rperm = ctx->row_perm;
+        const int has_scale = ctx->has_static_scale;
+        const int check_stab = ctx->par_check_piv_stab;
+        double tot_fl = 0.0;
+
+        if (n > 0 && ctx->serial_ws.w_dirty)
         {
-            ctx->stat[18] = (double)ctx->serial_ws.singular_row;
-            return ret;
+            memset(wr, 0, (size_t)n * sizeof(_double_t));
+            memset(wi, 0, (size_t)n * sizeof(_double_t));
+        }
+        ctx->serial_ws.w_dirty = 1;
+
+        for (k = 0; k < n; ++k)
+        {
+            _uint_t ls = l_ap[k], le = l_ap[k + 1];
+            _uint_t us = u_ap[k], ue = u_ap[k + 1];
+            _uint_t p, q;
+            double pr, pi;
+
+            if (ls == le && ue == us + 1 && b_ap[k + 1] == b_ap[k] + 1)
+            {
+                _uint_t bp = b_ap[k];
+                size_t mp = b_map[bp];
+                double s = 1.0;
+                if (has_scale)
+                {
+                    double rs = rscale ? rscale[rperm[k]] : 1.0;
+                    double cs = cscale ? cscale[b_ai[bp]] : 1.0;
+                    s = rs * cs;
+                }
+                pr = s * ax[2 * mp];
+                pi = s * ax[2 * mp + 1];
+                if (ctx->dyn_rscale) ctx->dyn_rscale[k] = 1.0;
+                if ((pr == 0.0 && pi == 0.0) || nics_is_bad_double(pr) || nics_is_bad_double(pi))
+                {
+                    ctx->stat[18] = (double)rperm[k];
+                    return (pr == 0.0 && pi == 0.0) ? NICS_ERR_NUM_SINGULAR : NICS_ERR_ABNORMAL_VAL;
+                }
+                u_ax[2 * us] = pr; u_ax[2 * us + 1] = pi;
+                nics_cdiv(1.0, 0.0, pr, pi, &diag_inv[2 * k], &diag_inv[2 * k + 1]);
+                continue;
+            }
+            if (row_to_sn && row_to_sn[k] >= 0)
+            {
+                ret = nics_refactorize_complex_row(ctx, &ctx->serial_ws, ax, k);
+                if (ret != NICS_OK) { ctx->stat[18] = (double)ctx->serial_ws.singular_row; return ret; }
+                for (p = ls; p < le; ++p) { _uint_t idx = l_ai[p]; wr[idx] = 0.0; wi[idx] = 0.0; }
+                for (p = us; p < ue; ++p) { _uint_t idx = u_ai[p]; wr[idx] = 0.0; wi[idx] = 0.0; }
+                continue;
+            }
+
+            if (ctx->dyn_rscale) ctx->dyn_rscale[k] = 1.0;
+            if (!has_scale)
+            {
+                for (p = b_ap[k]; p < b_ap[k + 1]; ++p)
+                {
+                    _uint_t sc = b_step ? b_step[p] : col_to_step[b_ai[p]];
+                    size_t mp = b_map[p];
+                    wr[sc] = ax[2 * mp];
+                    wi[sc] = ax[2 * mp + 1];
+                }
+            }
+            else
+            {
+                double rs = rscale ? rscale[rperm[k]] : 1.0;
+                for (p = b_ap[k]; p < b_ap[k + 1]; ++p)
+                {
+                    _uint_t orig_c = b_ai[p];
+                    _uint_t sc = b_step ? b_step[p] : col_to_step[orig_c];
+                    size_t mp = b_map[p];
+                    double s = rs * (cscale ? cscale[orig_c] : 1.0);
+                    wr[sc] = s * ax[2 * mp];
+                    wi[sc] = s * ax[2 * mp + 1];
+                }
+            }
+
+            for (p = ls; p < le; ++p)
+            {
+                _uint_t j = l_ai[p];
+                double wjr = wr[j], wji = wi[j], dr, di;
+                wr[j] = 0.0; wi[j] = 0.0;
+                nics_cmul(wjr, wji, diag_inv[2 * j], diag_inv[2 * j + 1], &dr, &di);
+                if (check_stab && nics_cabs2(dr, di) > 1e8)
+                { ctx->stat[18] = (double)rperm[k]; return NICS_ERR_NUM_SINGULAR; }
+                l_ax[2 * p] = dr; l_ax[2 * p + 1] = di;
+                if (dr != 0.0 || di != 0.0)
+                {
+                    if (row_to_sn && row_to_sn[j] >= 0)
+                    {
+                        const NicsSupernode *sn = &ctx->sns[row_to_sn[j]];
+                        _uint_t s0 = sn->start, bs = sn->size, m = sn->col_cnt;
+                        _uint_t rj = j - s0, c;
+                        size_t tri_plane = (size_t)bs * (size_t)sn->tri_stride;
+                        size_t u_plane = (size_t)bs * (size_t)sn->stride;
+                        const double *tr_r = sn->tri + (size_t)rj * sn->tri_stride;
+                        const double *tr_i = sn->tri + tri_plane + (size_t)rj * sn->tri_stride;
+                        const double *up_r = sn->u_panel + (size_t)rj * sn->stride;
+                        const double *up_i = sn->u_panel + u_plane + (size_t)rj * sn->stride;
+                        for (c = rj + 1; c < bs; ++c)
+                        {
+                            double ur = tr_r[c], ui = tr_i[c];
+                            wr[s0 + c] -= (dr * ur - di * ui);
+                            wi[s0 + c] -= (dr * ui + di * ur);
+                        }
+                        for (q = 0; q < m; ++q)
+                        {
+                            _uint_t cq = sn->cols[q];
+                            double ur = up_r[q], ui = up_i[q];
+                            wr[cq] -= (dr * ur - di * ui);
+                            wi[cq] -= (dr * ui + di * ur);
+                        }
+                        tot_fl += 8.0 * (double)(bs - rj - 1 + m) + 6.0;
+                    }
+                    else
+                    {
+                        _uint_t ujs = u_ap[j] + 1, uje = u_ap[j + 1];
+                        for (q = ujs; q < uje; ++q)
+                        {
+                            _uint_t col = u_ai[q];
+                            double ur = u_ax[2 * q], ui_v = u_ax[2 * q + 1];
+                            wr[col] -= (dr * ur - di * ui_v);
+                            wi[col] -= (dr * ui_v + di * ur);
+                        }
+                        tot_fl += 8.0 * (double)(uje - ujs) + 6.0;
+                    }
+                }
+            }
+
+            pr = wr[k]; pi = wi[k];
+            wr[k] = 0.0; wi[k] = 0.0;
+            if (check_stab)
+            {
+                double pabs2 = nics_cabs2(pr, pi), rmax2 = pabs2;
+                int need_hypot = (!isfinite(pabs2) || (pabs2 == 0.0 && (pr != 0.0 || pi != 0.0)));
+                for (p = us + 1; p < ue; ++p)
+                {
+                    _uint_t col = u_ai[p];
+                    double vr = wr[col], vi = wi[col];
+                    double av2 = nics_cabs2(vr, vi);
+                    wr[col] = 0.0; wi[col] = 0.0;
+                    u_ax[2 * p] = vr; u_ax[2 * p + 1] = vi;
+                    if (!isfinite(av2) || (av2 == 0.0 && (vr != 0.0 || vi != 0.0))) need_hypot = 1;
+                    if (av2 > rmax2) rmax2 = av2;
+                }
+                if (need_hypot)
+                {
+                    double pa = nics_cabs(pr, pi), rm = pa;
+                    for (p = us + 1; p < ue; ++p)
+                    { double av = nics_cabs(u_ax[2 * p], u_ax[2 * p + 1]); if (av > rm) rm = av; }
+                    if (pa < 1e-12 * rm)
+                    { ctx->stat[18] = (double)rperm[k]; return NICS_ERR_NUM_SINGULAR; }
+                }
+                else if (pabs2 < 1e-24 * rmax2)
+                { ctx->stat[18] = (double)rperm[k]; return NICS_ERR_NUM_SINGULAR; }
+            }
+            else
+            {
+                for (p = us + 1; p < ue; ++p)
+                {
+                    _uint_t col = u_ai[p];
+                    u_ax[2 * p] = wr[col]; u_ax[2 * p + 1] = wi[col];
+                    wr[col] = 0.0; wi[col] = 0.0;
+                }
+            }
+            if ((pr == 0.0 && pi == 0.0) || nics_is_bad_double(pr) || nics_is_bad_double(pi))
+            {
+                ctx->stat[18] = (double)rperm[k];
+                return (pr == 0.0 && pi == 0.0) ? NICS_ERR_NUM_SINGULAR : NICS_ERR_ABNORMAL_VAL;
+            }
+            u_ax[2 * us] = pr; u_ax[2 * us + 1] = pi;
+            nics_cdiv(1.0, 0.0, pr, pi, &diag_inv[2 * k], &diag_inv[2 * k + 1]);
+        }
+        ctx->serial_ws.flops += tot_fl;
+        ctx->serial_ws.w_dirty = 0;
+    }
+    else
+    {
+        ctx->serial_ws.w_dirty = 1;
+        for (k = 0; k < n; ++k)
+        {
+            ret = nics_refactorize_complex_row(ctx, &ctx->serial_ws, ax, k);
+            if (ret != NICS_OK)
+            {
+                ctx->stat[18] = (double)ctx->serial_ws.singular_row;
+                return ret;
+            }
         }
     }
 
