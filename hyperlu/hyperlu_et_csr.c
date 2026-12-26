@@ -508,44 +508,88 @@ int nics_et_factor(NicsLUContext *ctx, const _double_t *ax, int threads, int che
  * Zero-Accumulator Parallel Triangular Solve (ET-Solve)
  * ============================================================================ */
 
-static inline void et_solve_l_rows(
-    const NicsLUContext *ctx, double * __restrict y,
+static inline void et_solve_l_rows_fused(
+    const NicsLUContext *ctx, const _double_t * __restrict b, double * __restrict y,
     const _uint_t * __restrict rows, _uint_t cnt)
 {
     const _uint_t * __restrict l_ap = ctx->lu_l_ap;
     const _uint_t * __restrict l_ai = ctx->lu_l_ai;
     const _double_t * __restrict l_ax = ctx->lu_l_ax;
-    for (_uint_t idx = 0; idx < cnt; ++idx)
+    const _uint_t * __restrict rp = ctx->row_perm;
+    const _double_t * __restrict rs = ctx->row_scale;
+    if (rs)
     {
-        _uint_t k = rows[idx];
-        _uint_t p = l_ap[k], pe = l_ap[k + 1];
-        double sum = y[k];
-        for (; p + 3U < pe; p += 4U)
-            sum -= l_ax[p] * y[l_ai[p]] + l_ax[p + 1U] * y[l_ai[p + 1U]]
-                 + l_ax[p + 2U] * y[l_ai[p + 2U]] + l_ax[p + 3U] * y[l_ai[p + 3U]];
-        for (; p < pe; ++p) sum -= l_ax[p] * y[l_ai[p]];
-        y[k] = sum;
+        for (_uint_t idx = 0; idx < cnt; ++idx)
+        {
+            _uint_t k = rows[idx];
+            _uint_t r = rp[k];
+            _uint_t p = l_ap[k], pe = l_ap[k + 1];
+            double sum = rs[r] * b[r];
+            for (; p + 3U < pe; p += 4U)
+                sum -= l_ax[p] * y[l_ai[p]] + l_ax[p + 1U] * y[l_ai[p + 1U]]
+                     + l_ax[p + 2U] * y[l_ai[p + 2U]] + l_ax[p + 3U] * y[l_ai[p + 3U]];
+            for (; p < pe; ++p) sum -= l_ax[p] * y[l_ai[p]];
+            y[k] = sum;
+        }
+    }
+    else
+    {
+        for (_uint_t idx = 0; idx < cnt; ++idx)
+        {
+            _uint_t k = rows[idx];
+            _uint_t p = l_ap[k], pe = l_ap[k + 1];
+            double sum = b[rp[k]];
+            for (; p + 3U < pe; p += 4U)
+                sum -= l_ax[p] * y[l_ai[p]] + l_ax[p + 1U] * y[l_ai[p + 1U]]
+                     + l_ax[p + 2U] * y[l_ai[p + 2U]] + l_ax[p + 3U] * y[l_ai[p + 3U]];
+            for (; p < pe; ++p) sum -= l_ax[p] * y[l_ai[p]];
+            y[k] = sum;
+        }
     }
 }
 
-static inline void et_solve_u_rows_rev(
-    const NicsLUContext *ctx, double * __restrict y,
+static inline void et_solve_u_rows_rev_fused(
+    const NicsLUContext *ctx, double * __restrict y, _double_t * __restrict x,
     const _uint_t * __restrict rows, _uint_t cnt)
 {
     const _uint_t * __restrict u_ap = ctx->lu_u_ap;
     const _uint_t * __restrict u_ai = ctx->lu_u_ai;
     const _double_t * __restrict u_ax = ctx->lu_u_ax;
     const _double_t * __restrict dinv = ctx->diag_inv;
-    for (_uint_t idx = cnt; idx > 0; )
+    const _uint_t * __restrict cp = ctx->col_perm;
+    const _double_t * __restrict cs = ctx->col_scale;
+    if (cs)
     {
-        _uint_t k = rows[--idx];
-        _uint_t p = u_ap[k] + 1U, pe = u_ap[k + 1];
-        double sum = y[k];
-        for (; p + 3U < pe; p += 4U)
-            sum -= u_ax[p] * y[u_ai[p]] + u_ax[p + 1U] * y[u_ai[p + 1U]]
-                 + u_ax[p + 2U] * y[u_ai[p + 2U]] + u_ax[p + 3U] * y[u_ai[p + 3U]];
-        for (; p < pe; ++p) sum -= u_ax[p] * y[u_ai[p]];
-        y[k] = sum * dinv[k];
+        for (_uint_t idx = cnt; idx > 0; )
+        {
+            _uint_t k = rows[--idx];
+            _uint_t p = u_ap[k] + 1U, pe = u_ap[k + 1];
+            double sum = y[k];
+            for (; p + 3U < pe; p += 4U)
+                sum -= u_ax[p] * y[u_ai[p]] + u_ax[p + 1U] * y[u_ai[p + 1U]]
+                     + u_ax[p + 2U] * y[u_ai[p + 2U]] + u_ax[p + 3U] * y[u_ai[p + 3U]];
+            for (; p < pe; ++p) sum -= u_ax[p] * y[u_ai[p]];
+            double yk = sum * dinv[k];
+            _uint_t c = cp[k];
+            y[k] = yk;
+            x[c] = cs[c] * yk;
+        }
+    }
+    else
+    {
+        for (_uint_t idx = cnt; idx > 0; )
+        {
+            _uint_t k = rows[--idx];
+            _uint_t p = u_ap[k] + 1U, pe = u_ap[k + 1];
+            double sum = y[k];
+            for (; p + 3U < pe; p += 4U)
+                sum -= u_ax[p] * y[u_ai[p]] + u_ax[p + 1U] * y[u_ai[p + 1U]]
+                     + u_ax[p + 2U] * y[u_ai[p + 2U]] + u_ax[p + 3U] * y[u_ai[p + 3U]];
+            for (; p < pe; ++p) sum -= u_ax[p] * y[u_ai[p]];
+            double yk = sum * dinv[k];
+            y[k] = yk;
+            x[cp[k]] = yk;
+        }
     }
 }
 
@@ -554,66 +598,39 @@ void nics_et_solve_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws)
     NicsETCSR *et = (NicsETCSR *)ctx->et_csr;
     int tid = ws->tid, nth = (int)et->n_act;
     if (tid >= nth) return;
-    _uint_t n = et->n;
     double * __restrict y = ctx->solve_y;
     const double * __restrict b = et->solve_b;
     double * __restrict x = et->solve_x;
-    const _uint_t * __restrict rp = ctx->row_perm;
-    const _uint_t * __restrict cp = ctx->col_perm;
-    const _double_t * __restrict rs = ctx->row_scale;
-    const _double_t * __restrict cs = ctx->col_scale;
 
-    /* 1. Parallel permute & scale RHS */
-    {
-        _uint_t k0 = ((_uint_t)tid * n) / (_uint_t)nth;
-        _uint_t k1 = ((_uint_t)(tid + 1) * n) / (_uint_t)nth;
-        if (rs)
-            for (_uint_t k = k0; k < k1; ++k) { _uint_t r = rp[k]; y[k] = rs[r] * b[r]; }
-        else
-            for (_uint_t k = k0; k < k1; ++k) y[k] = b[rp[k]];
-    }
-    nics_fast_barrier_wait(&et->bar_cnt, &et->bar_gen, &et->bar_waiters, nth);
-
-    /* 2. Parallel forward L on independent subtree buckets (ZERO atomics, ZERO spine accumulators!) */
+    /* 1. Fused permute/scale + forward L on independent subtree buckets (ZERO atomics!) */
     for (;;)
     {
         _uint_t bkt = __atomic_fetch_add(&et->sub_next, 1U, __ATOMIC_RELAXED);
         if (bkt >= et->n_sub) break;
         _uint_t s0 = et->sub_off[bkt], s1 = et->sub_off[bkt + 1];
-        et_solve_l_rows(ctx, y, et->sub_rows + s0, s1 - s0);
+        et_solve_l_rows_fused(ctx, b, y, et->sub_rows + s0, s1 - s0);
     }
     nics_fast_barrier_wait(&et->bar_cnt, &et->bar_gen, &et->bar_waiters, nth);
 
-    /* 3. Thread 0 solves tiny top spine (L_spine forward + U_spine backward) */
+    /* 2. Thread 0 solves tiny top spine (fused L_spine forward + U_spine backward + unpermute/unscale) */
     if (tid == 0)
     {
         if (et->n_spine > 0)
         {
-            et_solve_l_rows(ctx, y, et->spine_rows, et->n_spine);
-            et_solve_u_rows_rev(ctx, y, et->spine_rows, et->n_spine);
+            et_solve_l_rows_fused(ctx, b, y, et->spine_rows, et->n_spine);
+            et_solve_u_rows_rev_fused(ctx, y, x, et->spine_rows, et->n_spine);
         }
         __atomic_store_n(&et->sub_next, 0, __ATOMIC_RELAXED);
     }
     nics_fast_barrier_wait(&et->bar_cnt, &et->bar_gen, &et->bar_waiters, nth);
 
-    /* 4. Parallel backward U on independent subtree buckets (reverse order, read-only y[spine]) */
+    /* 3. Fused backward U + unpermute/unscale on independent subtree buckets (read-only y[spine]) */
     for (;;)
     {
         _uint_t bkt = __atomic_fetch_add(&et->sub_next, 1U, __ATOMIC_RELAXED);
         if (bkt >= et->n_sub) break;
         _uint_t s0 = et->sub_off[bkt], s1 = et->sub_off[bkt + 1];
-        et_solve_u_rows_rev(ctx, y, et->sub_rows + s0, s1 - s0);
-    }
-    nics_fast_barrier_wait(&et->bar_cnt, &et->bar_gen, &et->bar_waiters, nth);
-
-    /* 5. Parallel unpermute & unscale */
-    {
-        _uint_t k0 = ((_uint_t)tid * n) / (_uint_t)nth;
-        _uint_t k1 = ((_uint_t)(tid + 1) * n) / (_uint_t)nth;
-        if (cs)
-            for (_uint_t k = k0; k < k1; ++k) { _uint_t c = cp[k]; x[c] = cs[c] * y[k]; }
-        else
-            for (_uint_t k = k0; k < k1; ++k) x[cp[k]] = y[k];
+        et_solve_u_rows_rev_fused(ctx, y, x, et->sub_rows + s0, s1 - s0);
     }
 }
 

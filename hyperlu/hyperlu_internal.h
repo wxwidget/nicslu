@@ -389,6 +389,7 @@ typedef struct NicsLUContext
     int              par_order_count;
     int              par_order_next;
     int              par_use_metric_nnz;
+    _Alignas(64) uint64_t par_order_best_bits;
     _uint_t          par_dense_thresh;
     _uint_t         *par_sym_ap;
     _uint_t         *par_sym_ai;
@@ -568,9 +569,11 @@ int  nics_build_sym_pattern(_uint_t n, const _uint_t *ap, const _uint_t *ai,
                             _uint_t **out_ap, _uint_t **out_ai);
 int  nics_compute_ordering(int method, _uint_t n, const _uint_t *sym_ap, const _uint_t *sym_ai,
                            _uint_t dense_thresh, _uint_t *perm);
+#define NICS_ERR_PRUNED (-20)
 int  nics_compute_ordering_and_cost(int method, _uint_t n, const _uint_t *sym_ap, const _uint_t *sym_ai,
                                     _uint_t dense_thresh, _uint_t *perm,
-                                    _uint_t *out_etree_h, double *out_flops, double *out_nnz);
+                                    _uint_t *out_etree_h, double *out_flops, double *out_nnz,
+                                    const uint64_t *prune_best_bits, int prune_use_nnz);
 int  nics_estimate_ordering_cost(_uint_t n, const _uint_t *sym_ap, const _uint_t *sym_ai,
                                  const _uint_t *perm,
                                  _uint_t *out_etree_h, double *out_flops, double *out_nnz);

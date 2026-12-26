@@ -722,9 +722,11 @@ int nics_compute_ordering_and_cost(
     _uint_t *perm,
     _uint_t *out_etree_h,
     double *out_flops,
-    double *out_nnz)
+    double *out_nnz,
+    const uint64_t *prune_best_bits,
+    int prune_use_nnz)
 {
-    _uint_t i, k, nel = 0, ndense = 0;
+    _uint_t i, k, nel = 0, ndense = 0, elim_steps = 0;
     _uint_t max_b, iw_cap, pfree, mindeg = 0;
     _uint_t hcap = 1, hmask = 0;
     _uint_t *pe, *len, *elen, *nv, *iw, *deg, *head, *next, *last;
@@ -734,6 +736,7 @@ int nics_compute_ordering_and_cost(
     _uint_t *sv_tail, *sv_next, *prev_ext;
     _uint_t *ht_touched;
     _uint_t wflg = 2;
+    double acc_nnz = 0.0, acc_flops = 0.0;
     int need_cost = (out_etree_h || out_flops || out_nnz);
     int cost_done = 0;
 
@@ -1022,6 +1025,27 @@ int nics_compute_ordering_and_cost(
         new_el_len = ncand;
         (void)new_el_len;
         (void)n_old_el;
+        if (prune_best_bits)
+        {
+            double d_off = (double)ext_sum, nv_d = (double)me_nv;
+            acc_nnz   += 2.0 * nv_d * d_off;
+            acc_flops += 2.0 * nv_d * d_off * d_off;
+            if ((++elim_steps & 255U) == 0U && nel >= (n >> 2))
+            {
+                uint64_t bbits = __atomic_load_n(prune_best_bits, __ATOMIC_RELAXED);
+                double best_v;
+                memcpy(&best_v, &bbits, sizeof(best_v));
+                if (best_v < 1e290 && (prune_use_nnz ? acc_nnz : acc_flops) > 2.0 * best_v)
+                {
+                    free(pe); free(len); free(elen); free(nv); free(iw); free(deg); free(head);
+                    free(next); free(last); free(w); free(parent); free(in_queue); free(dense_list);
+                    free(cand_list); free(e_tmp); free(v_tmp); free(hhead); free(hnext);
+                    free(sv_tail); free(sv_next); free(prev_ext); free(ht_touched);
+                    free(local_buf); free(wmark);
+                    return NICS_ERR_PRUNED;
+                }
+            }
+        }
 
         /* Update each variable u in cand_list using O(sum |e|) element-diff precomputation (AMD):
          *   1. For every live element e adjacent to any u in cand_list, compute |e \ L_me| ONCE
@@ -1501,7 +1525,7 @@ int nics_compute_ordering(
     _uint_t *perm)
 {
     return nics_compute_ordering_and_cost(method, n, sym_ap, sym_ai, dense_thresh, perm,
-                                            NULL, NULL, NULL);
+                                            NULL, NULL, NULL, NULL, 0);
 }
 
 /* ============================================================================
@@ -1728,7 +1752,24 @@ int nics_run_ordering_candidate(NicsLUContext *ctx, NicsOrderCand *cand)
 
     ret = nics_compute_ordering_and_cost(cand->method, ctx->n, ctx->par_sym_ap, ctx->par_sym_ai,
                                          ctx->par_dense_thresh, cand->perm,
-                                         &cand->etree_height, &cand->pred_flops, &cand->pred_nnz);
+                                         &cand->etree_height, &cand->pred_flops, &cand->pred_nnz,
+                                         &ctx->par_order_best_bits, ctx->par_use_metric_nnz);
+    if (ret == NICS_OK)
+    {
+        double m = ctx->par_use_metric_nnz ? cand->pred_nnz : cand->pred_flops;
+        uint64_t mbits;
+        memcpy(&mbits, &m, sizeof(mbits));
+        uint64_t cur = __atomic_load_n(&ctx->par_order_best_bits, __ATOMIC_RELAXED);
+        for (;;)
+        {
+            double cv;
+            memcpy(&cv, &cur, sizeof(cv));
+            if (m >= cv) break;
+            if (__atomic_compare_exchange_n(&ctx->par_order_best_bits, &cur, mbits, 1,
+                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                break;
+        }
+    }
     cand->status = ret;
     return ret;
 }

@@ -104,6 +104,16 @@
 - **算法**：新增文件作用域 `td_solve_lu_dense_avx512()`，将 `td_use_avx512f()` 特征检测提升到循环外一次完成。
 - **实测收益**：`twotone` `Sol` `22.56` → **`15.33 ms`（1.47x 提速）**，`DEV` 对 CKTSO 的 `Sol` 几何平均提升至 **`1.04x`**。
 
+### E17. `ET-Solve` 置换/缩放/反缩放融合（屏障 4 → 2，[`hyperlu_et_csr.c`](hyperlu_et_csr.c)）
+- **根因**：原 `nics_et_solve_worker_entry()` 先并行置换/缩放写入 `y[]`、过屏障、求解 `L`、过屏障、解 spine、过屏障、求解 `U`、过屏障、再反置换/反缩放写 `x[]`，共 4 个屏障和 2 轮全量 `y[]` 内存扫描。
+- **算法**：新增 `et_solve_l_rows_fused()` 与 `et_solve_u_rows_rev_fused()`——因各子树行集合互不相交且 `cross == 0`，前代直接读取 `rs[rp[k]] * b[rp[k]]`，回代算完 `y[k]` 立即写 `x[cp[k]] = cs[cp[k]] * y[k]`，消除 2 个全屏障（**4 → 2，同步减半**）和 2 次 `O(n)` 扫描。
+- **实测**：`hcircuit` `Sol` `1.14` → **`1.022 ms`**，`scircuit` `R4` `21.68` → **`21.27 ms`（1.14x 快于 CKTSO `24.2 ms`）**，`51/51` 全部 `relres <= 1e-12`。
+
+### E18. 自适应排序候选提前淘汰（[`hyperlu_order.c`](hyperlu_order.c)、[`hyperlu_api.c`](hyperlu_api.c)、[`hyperlu_internal.h`](hyperlu_internal.h)）
+- **根因**：并行评估 4–6 个排序候选时，早期已明显劣势的候选仍会跑完整轮消元与代价估计。
+- **算法**：在 `NicsLUContext` 增加缓存行对齐的原子共享最优界 `par_order_best_bits`（IEEE-754 位序比较），候选完成时以无锁 CAS 更新最小值；`nics_compute_ordering_and_cost()` 每 256 步检查累计代价，在 `nel >= n/4` 且累计代价超过 `2.0 * best` 时提前终止并返回 `NICS_ERR_PRUNED`。
+- **实测验证**：全量 51 矩阵 **`nnzLU` 差异为 `0/51`**（保守 `2.0x` 边界零误剪），`51/51` 严格通过。
+
 ---
 
 ## 2. 负向/已回滚实验归档（避免重复踩坑）
