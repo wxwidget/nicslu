@@ -568,6 +568,9 @@ int  nics_build_sym_pattern(_uint_t n, const _uint_t *ap, const _uint_t *ai,
                             _uint_t **out_ap, _uint_t **out_ai);
 int  nics_compute_ordering(int method, _uint_t n, const _uint_t *sym_ap, const _uint_t *sym_ai,
                            _uint_t dense_thresh, _uint_t *perm);
+int  nics_compute_ordering_and_cost(int method, _uint_t n, const _uint_t *sym_ap, const _uint_t *sym_ai,
+                                    _uint_t dense_thresh, _uint_t *perm,
+                                    _uint_t *out_etree_h, double *out_flops, double *out_nnz);
 int  nics_estimate_ordering_cost(_uint_t n, const _uint_t *sym_ap, const _uint_t *sym_ai,
                                  const _uint_t *perm,
                                  _uint_t *out_etree_h, double *out_flops, double *out_nnz);

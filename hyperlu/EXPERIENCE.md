@@ -89,6 +89,21 @@
   - `bcircuit`（`HELDOUT`）：`F4` `14.5` → **`5.25 ms`（2.07x 快于 CKTSO `10.87 ms`）**，`R4` **`4.94 ms`（1.62x 快于 CKTSO `8.00 ms`）**，`Sol` **`1.10 ms`（1.75x 快于 CKTSO `1.92 ms`）**，`relres=7.0e-17`
   - `scircuit`（`DEV`）：`F4` **`28.8 ms`（反超 CKTSO `29.3 ms`）**，`R4` **`22.9 ms`（反超 CKTSO `24.2 ms`）**
 
+### E14. 排序代价计算融合与单块内存池化（[`hyperlu_order.c`](hyperlu_order.c)、[`hyperlu_api.c`](hyperlu_api.c)）
+- **根因**：每个排序候选在 `nics_compute_ordering()` 内已构建消元树并完成后序遍历，随后 `nics_estimate_ordering_cost()` 又发起 13 次独立 `malloc/calloc` 并重复构建同一棵消元树与后序序列。
+- **算法**：新增 `nics_compute_ordering_and_cost()`，直接复用后序化阶段产生的消元树与后序数组（`0..n-1` 已为合法后序），零额外分配原地完成 Gilbert-Ng-Peyton 列计数与树高统计；`nics_estimate_ordering_cost()` 本身也将 13 次独立分配合并为单块连续 slab。
+- **实测收益**：`scircuit` `Analyze` `1313.6` → **`740.7 ms`（1.77x）**、`nasasrb` `2656.4` → **`1766.6 ms`（1.50x）**、`aft02` `108.6` → **`86.0 ms`（1.26x）**、`mhd1280a` `16.7` → **`13.7 ms`（1.21x）**、`twotone` `3302.4` → **`2836.1 ms`（1.16x）**。
+
+### E15. 排序桶队列惰性更新与 2 的幂次哈希掩码（[`hyperlu_order.c`](hyperlu_order.c)）
+- **根因**：AMD/AMF/AMO 主循环中，Pass B 对每个候选节点无条件执行 `bq_remove` 再在 Pass C 执行 `bq_insert`（即使得分未变），且超变量哈希分桶使用昂贵的 `% n` 整数除法。
+- **算法**：超变量哈希表容量取 2 的幂次并用 `& hmask` 替代 `% n`；Pass B 仅在节点被直接消去/吸收时移出队列，Pass C 中若存活节点已在队列且新旧得分相等则直接跳过 `bq_remove` + `bq_insert`。
+- **附带收益**：顺带微幅降低 11/12 差异矩阵的 `nnzLU`（`scircuit` `2.265M → 2.252M`、`twotone` `8.678M → 8.671M`、`bcircuit` `948.8k → 944.4k`、`bcsstk17` `2.166M → 2.160M`），`scircuit` `F4` 进一步降至 **`22.4 ms`（1.30x 快于 CKTSO `29.3 ms`）**。
+
+### E16. Schur 补稠密三角回代派发提升（[`hyperlu_tail_dense.c`](hyperlu_tail_dense.c)）
+- **根因**：`nics_td_solve()` 对 `K×K`（`twotone` 中 `K=2048`）稠密 `L_22`/`U_22` 三角回代逐行调用 `td_dot_pd()`，产生 4,095 次运行时 AVX-512 特征派发分支开销。
+- **算法**：新增文件作用域 `td_solve_lu_dense_avx512()`，将 `td_use_avx512f()` 特征检测提升到循环外一次完成。
+- **实测收益**：`twotone` `Sol` `22.56` → **`15.33 ms`（1.47x 提速）**，`DEV` 对 CKTSO 的 `Sol` 几何平均提升至 **`1.04x`**。
+
 ---
 
 ## 2. 负向/已回滚实验归档（避免重复踩坑）
@@ -137,9 +152,9 @@
 
 | Split | vs **KLU** | vs **UMFPACK** | vs **NICSLU_202110** | vs **CKTSO** |
 |---|---|---|---|---|
-| **DEV (21)** | `F1=5.17x F4=6.56x R4=3.45x Sol=1.56x` | `F1=9.05x F4=12.40x Sol=7.69x` | `F1=2.03x F4=2.21x R4=1.15x Sol=1.31x` | **`F1=1.72x F4=1.14x R4=1.01x Sol=1.01x`** |
-| **HELDOUT (15)** | `F1=5.46x F4=7.97x R4=4.31x Sol=1.82x` | `F1=7.28x F4=10.34x Sol=10.26x` | `F1=1.90x F4=2.07x R4=0.99x Sol=1.34x` | **`F1=1.65x F4=1.09x`** `R4=0.90x` **`Sol=1.18x`** |
-| **BLIND (15)** | `F1=4.47x F4=5.67x R4=2.94x Sol=1.63x` | `F1=11.80x F4=15.98x Sol=9.64x` | `F1=2.22x F4=2.45x R4=1.57x Sol=1.37x` | **`F1=1.96x F4=1.21x R4=1.05x Sol=1.12x`** |
+| **DEV (21)** | `F1=5.05x F4=6.47x R4=3.40x Sol=1.55x` | `F1=8.83x F4=12.41x Sol=7.90x` | `F1=1.98x F4=2.21x R4=1.13x Sol=1.35x` | **`F1=1.68x F4=1.14x R4=1.00x Sol=1.04x`** |
+| **HELDOUT (15)** | `F1=5.45x F4=7.87x R4=4.33x Sol=1.81x` | `F1=7.28x F4=10.23x Sol=10.26x` | `F1=1.89x F4=2.05x R4=0.99x Sol=1.34x` | **`F1=1.64x F4=1.08x`** `R4=0.90x` **`Sol=1.18x`** |
+| **BLIND (15)** | `F1=4.30x F4=5.61x R4=2.97x Sol=1.67x` | `F1=11.67x F4=16.10x Sol=10.15x` | `F1=2.21x F4=2.51x R4=1.65x Sol=1.48x` | **`F1=1.94x F4=1.24x R4=1.10x Sol=1.20x`** |
 | **通过率** | HyperLU **51/51** vs 39/51 | **51/51** vs 46/51 | **51/51** vs 46/51 | **51/51** vs 46/51 |
 
 ## 4. 下一阶段冲刺 2x 全面超越 CKTSO 路线图

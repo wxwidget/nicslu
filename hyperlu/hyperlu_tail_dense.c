@@ -1182,6 +1182,22 @@ static inline double td_dot_pd(const double * __restrict a, const double * __res
     return sum;
 }
 
+#ifdef NICS_TD_CAN_AVX512
+__attribute__((target("avx512f,fma")))
+static void td_solve_lu_dense_avx512(
+    const double * __restrict S, _uint_t ld, const double * __restrict sdinv,
+    double * __restrict y2, _uint_t K)
+{
+    for (_uint_t r = 1; r < K; ++r)
+        y2[r] -= td_dot_avx512(S + (size_t)r * ld, y2, r);
+    for (_uint_t r = K; r > 0; )
+    {
+        --r;
+        y2[r] = (y2[r] - td_dot_avx512(S + (size_t)r * ld + r + 1, y2 + r + 1, K - r - 1)) * sdinv[r];
+    }
+}
+#endif
+
 /* Dense triangular forward/backward solve on K x K matrix S */
 int nics_td_solve(NicsLUContext *ctx, const _double_t *b, _double_t *x)
 {
@@ -1241,15 +1257,20 @@ int nics_td_solve(NicsLUContext *ctx, const _double_t *b, _double_t *x)
         if (pr != r) { double tmp = y2[r]; y2[r] = y2[pr]; y2[pr] = tmp; }
     }
 
-    /* 5. Dense forward solve L_22 y_2 = y_2 (unit lower triangular in S) */
-    for (_uint_t r = 1; r < K; ++r)
-        y2[r] -= td_dot_pd(S + (size_t)r * ld, y2, r);
-
-    /* 6. Dense backward solve U_22 y_2 = y_2 (upper triangular in S) */
-    for (_uint_t r = K; r > 0; )
+    /* 5-6. Dense forward/backward solve L_22 U_22 y_2 = y_2 (single dispatch!) */
+#ifdef NICS_TD_CAN_AVX512
+    if (td_use_avx512f())
+        td_solve_lu_dense_avx512(S, ld, sdinv, y2, K);
+    else
+#endif
     {
-        --r;
-        y2[r] = (y2[r] - td_dot_pd(S + (size_t)r * ld + r + 1, y2 + r + 1, K - r - 1)) * sdinv[r];
+        for (_uint_t r = 1; r < K; ++r)
+            y2[r] -= td_dot_pd(S + (size_t)r * ld, y2, r);
+        for (_uint_t r = K; r > 0; )
+        {
+            --r;
+            y2[r] = (y2[r] - td_dot_pd(S + (size_t)r * ld + r + 1, y2 + r + 1, K - r - 1)) * sdinv[r];
+        }
     }
 
     /* 7. Sparse backward solve U_11 y_1 = z_1 - U_12 y_2 on [0..s0) */

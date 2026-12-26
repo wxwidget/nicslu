@@ -707,20 +707,26 @@ static inline void bq_insert(
     if (d < *mindeg) *mindeg = d;
 }
 
+static _uint_t uf_find(_uint_t *ancestor, _uint_t x);
+
 /*
  * Fast quotient-graph AMD / supervariable-normalized AMF ordering.
  * Produces perm[0..n-1] such that perm[k] = original vertex eliminated at step k.
  */
-int nics_compute_ordering(
+int nics_compute_ordering_and_cost(
     int method,
     _uint_t n,
     const _uint_t *sym_ap,
     const _uint_t *sym_ai,
     _uint_t dense_thresh,
-    _uint_t *perm)
+    _uint_t *perm,
+    _uint_t *out_etree_h,
+    double *out_flops,
+    double *out_nnz)
 {
     _uint_t i, k, nel = 0, ndense = 0;
     _uint_t max_b, iw_cap, pfree, mindeg = 0;
+    _uint_t hcap = 1, hmask = 0;
     _uint_t *pe, *len, *elen, *nv, *iw, *deg, *head, *next, *last;
     _uint_t *w, *parent, *in_queue, *dense_list;
     _uint_t *cand_list, *e_tmp, *v_tmp;
@@ -728,21 +734,35 @@ int nics_compute_ordering(
     _uint_t *sv_tail, *sv_next, *prev_ext;
     _uint_t *ht_touched;
     _uint_t wflg = 2;
+    int need_cost = (out_etree_h || out_flops || out_nnz);
+    int cost_done = 0;
 
     if (method == NICS_ORD_ND)
     {
         double fac = (n > 0 && dense_thresh > 0) ? ((double)dense_thresh / sqrt((double)n)) : 10.0;
+        int rc;
         if (fac < 1.0) fac = 10.0;
-        return nics_nd_camd_order(n, sym_ap, sym_ai, fac, perm);
+        rc = nics_nd_camd_order(n, sym_ap, sym_ai, fac, perm);
+        if (rc == NICS_OK && need_cost)
+            rc = nics_estimate_ordering_cost(n, sym_ap, sym_ai, perm, out_etree_h, out_flops, out_nnz);
+        return rc;
     }
     QGState qgs;
     _uint_t *local_buf = NULL, *wmark = NULL;
     size_t nnz_sym;
 
-    if (n == 0) return NICS_OK;
+    if (n == 0)
+    {
+        if (out_etree_h) *out_etree_h = 0;
+        if (out_flops) *out_flops = 0.0;
+        if (out_nnz) *out_nnz = 0.0;
+        return NICS_OK;
+    }
     if (method == ORDERING_NATURAL || n <= 2)
     {
         for (i = 0; i < n; ++i) perm[i] = i;
+        if (need_cost)
+            return nics_estimate_ordering_cost(n, sym_ap, sym_ai, perm, out_etree_h, out_flops, out_nnz);
         return NICS_OK;
     }
     nnz_sym = sym_ap[n];
@@ -750,6 +770,9 @@ int nics_compute_ordering(
     max_b = (method == ORDERING_AMD) ? n : (n * 4);
     if (max_b > 500000U) max_b = 500000U;
     if (max_b < n) max_b = n;
+
+    while (hcap < n && hcap < ((_uint_t)1U << 24)) hcap <<= 1;
+    hmask = hcap - 1U;
 
     iw_cap = (_uint_t)(nnz_sym + nnz_sym / 2 + (_size_t)n * 4 + 64);
     if ((size_t)iw_cap < nnz_sym + (size_t)n * 2 + 64)
@@ -771,7 +794,7 @@ int nics_compute_ordering(
     cand_list  = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
     e_tmp      = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
     v_tmp      = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-    hhead      = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    hhead      = (_uint_t *)malloc((size_t)hcap * sizeof(_uint_t));
     hnext      = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
     sv_tail    = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
     sv_next    = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
@@ -794,7 +817,8 @@ int nics_compute_ordering(
     }
 
     for (i = 0; i <= max_b; ++i) head[i] = NICS_EMPTY;
-    for (i = 0; i < n; ++i) { hhead[i] = NICS_EMPTY; sv_tail[i] = i; sv_next[i] = NICS_EMPTY; }
+    for (i = 0; i < hcap; ++i) hhead[i] = NICS_EMPTY;
+    for (i = 0; i < n; ++i) { sv_tail[i] = i; sv_next[i] = NICS_EMPTY; }
 
     /* Adjust dense threshold slightly for AMO3 */
     if (dense_thresh == 0)
@@ -1129,18 +1153,20 @@ int nics_compute_ordering(
 
                 prev_ext[u] = ext_u;
 
-                if (in_queue[u])
-                    bq_remove(u, head, next, last, deg);
                 if (ext_u == 0)
                 {
                     _uint_t sv;
+                    if (in_queue[u])
+                    {
+                        bq_remove(u, head, next, last, deg);
+                        in_queue[u] = 0;
+                    }
                     for (sv = u; sv != NICS_EMPTY; sv = sv_next[sv])
                         perm[nel++] = sv;
                     parent[u] = me;
                     nv[u] = 0;
                     pe[u] = NICS_EMPTY;
                     len[u] = 0;
-                    in_queue[u] = 0;
                 }
                 else
                 {
@@ -1154,15 +1180,14 @@ int nics_compute_ordering(
                         hsum += x * 2654435761U;
                         hxor ^= x * 2246822519U;
                     }
-                    hb = (hsum ^ (hxor >> 5)) % n;
+                    hb = (hsum ^ (hxor >> 5)) & hmask;
                     if (hhead[hb] == NICS_EMPTY) ht_touched[n_ht++] = hb;
                     hnext[u] = hhead[hb];
                     hhead[hb] = u;
-                    in_queue[u] = 0; /* will insert survivors after Pass C */
                 }
             }
 
-            /* Pass C: Supervariable detection & coalescing + bucket-queue reinsertion */
+            /* Pass C: Supervariable detection & coalescing + lazy bucket-queue update */
             for (ci = 0; ci < n_ht; ++ci)
             {
                 _uint_t hb = ht_touched[ci];
@@ -1205,6 +1230,11 @@ int nics_compute_ordering(
                                 {
                                     /* Merge supervariable vj into vi! */
                                     _uint_t nvj = nv[vj];
+                                    if (in_queue[vj])
+                                    {
+                                        bq_remove(vj, head, next, last, deg);
+                                        in_queue[vj] = 0;
+                                    }
                                     nv[vi] += nvj;
                                     nv[vj] = 0;
                                     pe[vj] = NICS_EMPTY;
@@ -1222,6 +1252,11 @@ int nics_compute_ordering(
                         if (prev_ext[vi] == 0)
                         {
                             _uint_t sv;
+                            if (in_queue[vi])
+                            {
+                                bq_remove(vi, head, next, last, deg);
+                                in_queue[vi] = 0;
+                            }
                             for (sv = vi; sv != NICS_EMPTY; sv = sv_next[sv])
                                 perm[nel++] = sv;
                             parent[vi] = me;
@@ -1232,8 +1267,20 @@ int nics_compute_ordering(
                         else
                         {
                             _uint_t sc = qg_score_node(&qgs, vi, prev_ext[vi]);
-                            bq_insert(vi, sc, max_b, head, next, last, deg, &mindeg);
-                            in_queue[vi] = 1;
+                            if (sc > max_b) sc = max_b;
+                            if (in_queue[vi])
+                            {
+                                if (deg[vi] != sc)
+                                {
+                                    bq_remove(vi, head, next, last, deg);
+                                    bq_insert(vi, sc, max_b, head, next, last, deg, &mindeg);
+                                }
+                            }
+                            else
+                            {
+                                bq_insert(vi, sc, max_b, head, next, last, deg, &mindeg);
+                                in_queue[vi] = 1;
+                            }
                         }
                     }
                     vi = next_vi;
@@ -1339,8 +1386,98 @@ int nics_compute_ordering(
         }
         if (p_idx == n)
         {
-            for (k = 0; k < n; ++k) deg[k] = perm[last[k]];
+            /* Map old step -> new postordered step in w[], and perm -> new perm */
+            for (k = 0; k < n; ++k)
+            {
+                _uint_t old_k = last[k];
+                deg[k] = perm[old_k];
+                w[old_k] = k;
+            }
             memcpy(perm, deg, (size_t)n * sizeof(_uint_t));
+
+            if (need_cost)
+            {
+                _uint_t *par_new  = nv;        /* length n */
+                _uint_t *pinv_new = pe;        /* length n */
+                _uint_t *anc_arr  = elen;      /* length n */
+                _uint_t *first_a  = next;      /* length n */
+                _uint_t *maxf_a   = prev_ext;  /* length n */
+                _uint_t *prevl_a  = in_queue;  /* length n */
+                _int_t  *delta_a  = (_int_t *)cand_list; /* length n */
+                _uint_t *ht_a     = e_tmp;     /* length n */
+                _uint_t max_h = 0;
+                double flops = 0.0, nnz_est = 0.0;
+
+                for (k = 0; k < n; ++k)
+                {
+                    _uint_t old_k = last[k];
+                    _uint_t old_p = len[old_k];
+                    par_new[k] = (old_p == NICS_EMPTY) ? NICS_EMPTY : w[old_p];
+                    pinv_new[perm[k]] = k;
+                    anc_arr[k] = k;
+                    first_a[k] = NICS_EMPTY;
+                    maxf_a[k] = 0;
+                    prevl_a[k] = NICS_EMPTY;
+                    delta_a[k] = 0;
+                    ht_a[k] = 0;
+                }
+                /* Height + first[] in one pass over postorder 0..n-1 */
+                for (k = 0; k < n; ++k)
+                {
+                    _uint_t par = par_new[k];
+                    _uint_t u = k;
+                    if (ht_a[k] + 1U > max_h) max_h = ht_a[k] + 1U;
+                    if (par != NICS_EMPTY && par > k && ht_a[k] + 1U > ht_a[par])
+                        ht_a[par] = ht_a[k] + 1U;
+                    delta_a[k] = (first_a[k] == NICS_EMPTY) ? 1 : 0;
+                    for (; u != NICS_EMPTY && first_a[u] == NICS_EMPTY; u = par_new[u])
+                        first_a[u] = k;
+                }
+                /* Exact Gilbert-Ng-Peyton column counts directly in postorder 0..n-1 */
+                for (k = 0; k < n; ++k)
+                {
+                    _uint_t orig = perm[k];
+                    _uint_t par = par_new[k];
+                    size_t p, pe_end = sym_ap[orig + 1];
+                    if (par != NICS_EMPTY) delta_a[par]--;
+                    for (p = sym_ap[orig]; p < pe_end; ++p)
+                    {
+                        _uint_t j = pinv_new[sym_ai[p]];
+                        if (j > k)
+                        {
+                            if (prevl_a[j] == NICS_EMPTY || first_a[k] > maxf_a[j])
+                            {
+                                delta_a[k]++;
+                                if (prevl_a[j] != NICS_EMPTY)
+                                {
+                                    _uint_t q = uf_find(anc_arr, prevl_a[j]);
+                                    delta_a[q]--;
+                                }
+                                maxf_a[j] = first_a[k];
+                                prevl_a[j] = k;
+                            }
+                        }
+                    }
+                    if (par != NICS_EMPTY) anc_arr[k] = par;
+                }
+                for (k = 0; k < n; ++k)
+                {
+                    _int_t c = delta_a[k];
+                    _uint_t par = par_new[k];
+                    if (c < 1) c = 1;
+                    if (par != NICS_EMPTY) delta_a[par] += delta_a[k];
+                    if (c > 1)
+                    {
+                        double off = (double)(c - 1);
+                        nnz_est += 2.0 * off;
+                        flops += 2.0 * off * off;
+                    }
+                }
+                if (out_etree_h) *out_etree_h = max_h;
+                if (out_flops) *out_flops = flops;
+                if (out_nnz) *out_nnz = nnz_est;
+                cost_done = 1;
+            }
         }
     }
 
@@ -1349,7 +1486,22 @@ int nics_compute_ordering(
     free(cand_list); free(e_tmp); free(v_tmp); free(hhead); free(hnext);
     free(sv_tail); free(sv_next); free(prev_ext); free(ht_touched);
     free(local_buf); free(wmark);
+
+    if (need_cost && !cost_done)
+        return nics_estimate_ordering_cost(n, sym_ap, sym_ai, perm, out_etree_h, out_flops, out_nnz);
     return NICS_OK;
+}
+
+int nics_compute_ordering(
+    int method,
+    _uint_t n,
+    const _uint_t *sym_ap,
+    const _uint_t *sym_ai,
+    _uint_t dense_thresh,
+    _uint_t *perm)
+{
+    return nics_compute_ordering_and_cost(method, n, sym_ap, sym_ai, dense_thresh, perm,
+                                            NULL, NULL, NULL);
 }
 
 /* ============================================================================
@@ -1395,27 +1547,26 @@ int nics_estimate_ordering_cost(
         return NICS_OK;
     }
 
-    pinv     = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-    parent   = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-    anc      = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-    first    = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-    maxfirst = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-    prevleaf = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-    delta    = (_int_t *)calloc((size_t)n, sizeof(_int_t));
-    height   = (_uint_t *)calloc((size_t)n, sizeof(_uint_t));
-    colcount = (_uint_t *)calloc((size_t)n, sizeof(_uint_t));
-    post     = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-    child    = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-    sib      = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-    stk      = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    _uint_t *slab = (_uint_t *)malloc((size_t)n * 13U * sizeof(_uint_t));
+    if (!slab) return NICS_ERR_OOM;
 
-    if (!pinv || !parent || !anc || !first || !maxfirst || !prevleaf ||
-        !delta || !height || !colcount || !post || !child || !sib || !stk)
-    {
-        free(pinv); free(parent); free(anc); free(first); free(maxfirst); free(prevleaf);
-        free(delta); free(height); free(colcount); free(post); free(child); free(sib); free(stk);
-        return NICS_ERR_OOM;
-    }
+    pinv     = slab + (size_t)n * 0U;
+    parent   = slab + (size_t)n * 1U;
+    anc      = slab + (size_t)n * 2U;
+    first    = slab + (size_t)n * 3U;
+    maxfirst = slab + (size_t)n * 4U;
+    prevleaf = slab + (size_t)n * 5U;
+    delta    = (_int_t *)(slab + (size_t)n * 6U);
+    height   = slab + (size_t)n * 7U;
+    colcount = slab + (size_t)n * 8U;
+    post     = slab + (size_t)n * 9U;
+    child    = slab + (size_t)n * 10U;
+    sib      = slab + (size_t)n * 11U;
+    stk      = slab + (size_t)n * 12U;
+
+    memset(delta, 0, (size_t)n * sizeof(_int_t));
+    memset(height, 0, (size_t)n * sizeof(_uint_t));
+    memset(colcount, 0, (size_t)n * sizeof(_uint_t));
 
     for (k = 0; k < n; ++k)
     {
@@ -1561,8 +1712,7 @@ int nics_estimate_ordering_cost(
         }
     }
 
-    free(pinv); free(parent); free(anc); free(first); free(maxfirst); free(prevleaf);
-    free(delta); free(height); free(colcount); free(post); free(child); free(sib); free(stk);
+    free(slab);
 
     if (out_etree_h) *out_etree_h = max_h;
     if (out_flops) *out_flops = flops;
@@ -1576,17 +1726,9 @@ int nics_run_ordering_candidate(NicsLUContext *ctx, NicsOrderCand *cand)
     cand->perm = (_uint_t *)malloc((size_t)ctx->n * sizeof(_uint_t));
     if (!cand->perm) { cand->status = NICS_ERR_OOM; return NICS_ERR_OOM; }
 
-    ret = nics_compute_ordering(cand->method, ctx->n, ctx->par_sym_ap, ctx->par_sym_ai,
-                                ctx->par_dense_thresh, cand->perm);
-    if (ret != NICS_OK)
-    {
-        cand->status = ret;
-        return ret;
-    }
-
-    ret = nics_estimate_ordering_cost(ctx->n, ctx->par_sym_ap, ctx->par_sym_ai,
-                                      cand->perm,
-                                      &cand->etree_height, &cand->pred_flops, &cand->pred_nnz);
+    ret = nics_compute_ordering_and_cost(cand->method, ctx->n, ctx->par_sym_ap, ctx->par_sym_ai,
+                                         ctx->par_dense_thresh, cand->perm,
+                                         &cand->etree_height, &cand->pred_flops, &cand->pred_nnz);
     cand->status = ret;
     return ret;
 }

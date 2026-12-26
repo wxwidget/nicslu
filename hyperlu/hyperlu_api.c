@@ -485,8 +485,8 @@ int NicsLU_Analyze(
                                     if (ord_mode >= ORDERING_AMD && ord_mode <= ORDERING_AMDF)
                                     {
                                         _uint_t eh = 0;
-                                        nics_compute_ordering(ord_mode, bs, sub_sap, sub_sai, dth, sub_perm);
-                                        nics_estimate_ordering_cost(bs, sub_sap, sub_sai, sub_perm, &eh, &blk_fl, &blk_nn);
+                                        nics_compute_ordering_and_cost(ord_mode, bs, sub_sap, sub_sai, dth, sub_perm,
+                                                                       &eh, &blk_fl, &blk_nn);
                                         chosen_ord = ord_mode;
                                     }
                                     else
@@ -536,9 +536,8 @@ int NicsLU_Analyze(
                                                 _uint_t eh = 0;
                                                 bcands[m_i].perm = bp;
                                                 bcands[m_i].status = NICS_ERR_OOM;
-                                                if (bp && nics_compute_ordering(bm[m_i], bs, sub_sap, sub_sai, dth, bp) == NICS_OK &&
-                                                    nics_estimate_ordering_cost(bs, sub_sap, sub_sai, bp, &eh,
-                                                                                &bcands[m_i].pred_flops, &bcands[m_i].pred_nnz) == NICS_OK)
+                                                if (bp && nics_compute_ordering_and_cost(bm[m_i], bs, sub_sap, sub_sai, dth, bp, &eh,
+                                                                                         &bcands[m_i].pred_flops, &bcands[m_i].pred_nnz) == NICS_OK)
                                                 {
                                                     bcands[m_i].status = NICS_OK;
                                                 }
@@ -629,15 +628,14 @@ int NicsLU_Analyze(
         }
         else if (ord_mode >= ORDERING_AMD && ord_mode <= ORDERING_AMDF)
         {
-            ret = nics_compute_ordering(ord_mode, n, sym_ap, sym_ai, dense_thresh, ord_perm);
+            ret = nics_compute_ordering_and_cost(ord_mode, n, sym_ap, sym_ai, dense_thresh, ord_perm,
+                                                 &best_etree_h, &best_flops, &best_nnz);
             if (ret != NICS_OK)
             {
                 free(sym_ap); free(sym_ai); free(row_match); free(col_match); free(ord_perm);
                 return ret;
             }
             chosen_ord = ord_mode;
-            nics_estimate_ordering_cost(n, sym_ap, sym_ai, ord_perm,
-                                        &best_etree_h, &best_flops, &best_nnz);
         }
         else
         {
