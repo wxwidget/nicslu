@@ -722,13 +722,10 @@ int nics_compute_ordering_and_cost(
     _uint_t *perm,
     _uint_t *out_etree_h,
     double *out_flops,
-    double *out_nnz,
-    const uint64_t *prune_best_bits,
-    int prune_use_nnz)
+    double *out_nnz)
 {
-    _uint_t i, k, nel = 0, ndense = 0, elim_steps = 0;
+    _uint_t i, k, nel = 0, ndense = 0;
     _uint_t max_b, iw_cap, pfree, mindeg = 0;
-    _uint_t hcap = 1, hmask = 0;
     _uint_t *pe, *len, *elen, *nv, *iw, *deg, *head, *next, *last;
     _uint_t *w, *parent, *in_queue, *dense_list;
     _uint_t *cand_list, *e_tmp, *v_tmp;
@@ -736,7 +733,6 @@ int nics_compute_ordering_and_cost(
     _uint_t *sv_tail, *sv_next, *prev_ext;
     _uint_t *ht_touched;
     _uint_t wflg = 2;
-    double acc_nnz = 0.0, acc_flops = 0.0;
     int need_cost = (out_etree_h || out_flops || out_nnz);
     int cost_done = 0;
 
@@ -774,8 +770,6 @@ int nics_compute_ordering_and_cost(
     if (max_b > 500000U) max_b = 500000U;
     if (max_b < n) max_b = n;
 
-    while (hcap < n && hcap < ((_uint_t)1U << 24)) hcap <<= 1;
-    hmask = hcap - 1U;
 
     iw_cap = (_uint_t)(nnz_sym + nnz_sym / 2 + (_size_t)n * 4 + 64);
     if ((size_t)iw_cap < nnz_sym + (size_t)n * 2 + 64)
@@ -797,7 +791,7 @@ int nics_compute_ordering_and_cost(
     cand_list  = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
     e_tmp      = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
     v_tmp      = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-    hhead      = (_uint_t *)malloc((size_t)hcap * sizeof(_uint_t));
+    hhead      = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
     hnext      = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
     sv_tail    = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
     sv_next    = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
@@ -820,8 +814,7 @@ int nics_compute_ordering_and_cost(
     }
 
     for (i = 0; i <= max_b; ++i) head[i] = NICS_EMPTY;
-    for (i = 0; i < hcap; ++i) hhead[i] = NICS_EMPTY;
-    for (i = 0; i < n; ++i) { sv_tail[i] = i; sv_next[i] = NICS_EMPTY; }
+    for (i = 0; i < n; ++i) { hhead[i] = NICS_EMPTY; sv_tail[i] = i; sv_next[i] = NICS_EMPTY; }
 
     /* Adjust dense threshold slightly for AMO3 */
     if (dense_thresh == 0)
@@ -1025,27 +1018,6 @@ int nics_compute_ordering_and_cost(
         new_el_len = ncand;
         (void)new_el_len;
         (void)n_old_el;
-        if (prune_best_bits)
-        {
-            double d_off = (double)ext_sum, nv_d = (double)me_nv;
-            acc_nnz   += 2.0 * nv_d * d_off;
-            acc_flops += 2.0 * nv_d * d_off * d_off;
-            if ((++elim_steps & 255U) == 0U && nel >= (n >> 2))
-            {
-                uint64_t bbits = __atomic_load_n(prune_best_bits, __ATOMIC_RELAXED);
-                double best_v;
-                memcpy(&best_v, &bbits, sizeof(best_v));
-                if (best_v < 1e290 && (prune_use_nnz ? acc_nnz : acc_flops) > 2.0 * best_v)
-                {
-                    free(pe); free(len); free(elen); free(nv); free(iw); free(deg); free(head);
-                    free(next); free(last); free(w); free(parent); free(in_queue); free(dense_list);
-                    free(cand_list); free(e_tmp); free(v_tmp); free(hhead); free(hnext);
-                    free(sv_tail); free(sv_next); free(prev_ext); free(ht_touched);
-                    free(local_buf); free(wmark);
-                    return NICS_ERR_PRUNED;
-                }
-            }
-        }
 
         /* Update each variable u in cand_list using O(sum |e|) element-diff precomputation (AMD):
          *   1. For every live element e adjacent to any u in cand_list, compute |e \ L_me| ONCE
@@ -1177,20 +1149,18 @@ int nics_compute_ordering_and_cost(
 
                 prev_ext[u] = ext_u;
 
+                if (in_queue[u])
+                    bq_remove(u, head, next, last, deg);
                 if (ext_u == 0)
                 {
                     _uint_t sv;
-                    if (in_queue[u])
-                    {
-                        bq_remove(u, head, next, last, deg);
-                        in_queue[u] = 0;
-                    }
                     for (sv = u; sv != NICS_EMPTY; sv = sv_next[sv])
                         perm[nel++] = sv;
                     parent[u] = me;
                     nv[u] = 0;
                     pe[u] = NICS_EMPTY;
                     len[u] = 0;
+                    in_queue[u] = 0;
                 }
                 else
                 {
@@ -1204,10 +1174,11 @@ int nics_compute_ordering_and_cost(
                         hsum += x * 2654435761U;
                         hxor ^= x * 2246822519U;
                     }
-                    hb = (hsum ^ (hxor >> 5)) & hmask;
+                    hb = (hsum ^ (hxor >> 5)) % n;
                     if (hhead[hb] == NICS_EMPTY) ht_touched[n_ht++] = hb;
                     hnext[u] = hhead[hb];
                     hhead[hb] = u;
+                    in_queue[u] = 0;
                 }
             }
 
@@ -1254,11 +1225,6 @@ int nics_compute_ordering_and_cost(
                                 {
                                     /* Merge supervariable vj into vi! */
                                     _uint_t nvj = nv[vj];
-                                    if (in_queue[vj])
-                                    {
-                                        bq_remove(vj, head, next, last, deg);
-                                        in_queue[vj] = 0;
-                                    }
                                     nv[vi] += nvj;
                                     nv[vj] = 0;
                                     pe[vj] = NICS_EMPTY;
@@ -1276,11 +1242,6 @@ int nics_compute_ordering_and_cost(
                         if (prev_ext[vi] == 0)
                         {
                             _uint_t sv;
-                            if (in_queue[vi])
-                            {
-                                bq_remove(vi, head, next, last, deg);
-                                in_queue[vi] = 0;
-                            }
                             for (sv = vi; sv != NICS_EMPTY; sv = sv_next[sv])
                                 perm[nel++] = sv;
                             parent[vi] = me;
@@ -1291,20 +1252,8 @@ int nics_compute_ordering_and_cost(
                         else
                         {
                             _uint_t sc = qg_score_node(&qgs, vi, prev_ext[vi]);
-                            if (sc > max_b) sc = max_b;
-                            if (in_queue[vi])
-                            {
-                                if (deg[vi] != sc)
-                                {
-                                    bq_remove(vi, head, next, last, deg);
-                                    bq_insert(vi, sc, max_b, head, next, last, deg, &mindeg);
-                                }
-                            }
-                            else
-                            {
-                                bq_insert(vi, sc, max_b, head, next, last, deg, &mindeg);
-                                in_queue[vi] = 1;
-                            }
+                            bq_insert(vi, sc, max_b, head, next, last, deg, &mindeg);
+                            in_queue[vi] = 1;
                         }
                     }
                     vi = next_vi;
@@ -1525,7 +1474,7 @@ int nics_compute_ordering(
     _uint_t *perm)
 {
     return nics_compute_ordering_and_cost(method, n, sym_ap, sym_ai, dense_thresh, perm,
-                                            NULL, NULL, NULL, NULL, 0);
+                                            NULL, NULL, NULL);
 }
 
 /* ============================================================================
@@ -1752,24 +1701,7 @@ int nics_run_ordering_candidate(NicsLUContext *ctx, NicsOrderCand *cand)
 
     ret = nics_compute_ordering_and_cost(cand->method, ctx->n, ctx->par_sym_ap, ctx->par_sym_ai,
                                          ctx->par_dense_thresh, cand->perm,
-                                         &cand->etree_height, &cand->pred_flops, &cand->pred_nnz,
-                                         &ctx->par_order_best_bits, ctx->par_use_metric_nnz);
-    if (ret == NICS_OK)
-    {
-        double m = ctx->par_use_metric_nnz ? cand->pred_nnz : cand->pred_flops;
-        uint64_t mbits;
-        memcpy(&mbits, &m, sizeof(mbits));
-        uint64_t cur = __atomic_load_n(&ctx->par_order_best_bits, __ATOMIC_RELAXED);
-        for (;;)
-        {
-            double cv;
-            memcpy(&cv, &cur, sizeof(cv));
-            if (m >= cv) break;
-            if (__atomic_compare_exchange_n(&ctx->par_order_best_bits, &cur, mbits, 1,
-                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-                break;
-        }
-    }
+                                         &cand->etree_height, &cand->pred_flops, &cand->pred_nnz);
     cand->status = ret;
     return ret;
 }

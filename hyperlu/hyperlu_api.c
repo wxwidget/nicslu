@@ -486,7 +486,7 @@ int NicsLU_Analyze(
                                     {
                                         _uint_t eh = 0;
                                         nics_compute_ordering_and_cost(ord_mode, bs, sub_sap, sub_sai, dth, sub_perm,
-                                                                       &eh, &blk_fl, &blk_nn, NULL, 0);
+                                                                       &eh, &blk_fl, &blk_nn);
                                         chosen_ord = ord_mode;
                                     }
                                     else
@@ -511,8 +511,6 @@ int NicsLU_Analyze(
                                             ctx->par_order_cands = bcands;
                                             ctx->par_order_count = 6;
                                             ctx->par_order_next = 0;
-                                            ctx->par_use_metric_nnz = use_nnz;
-                                            { double inf_v = 1e300; uint64_t bits; memcpy(&bits, &inf_v, sizeof(bits)); ctx->par_order_best_bits = bits; }
                                             if (ctx->threads_created && ctx->pool_size > 1)
                                             {
                                                 ctx->active_threads = (ctx->pool_size < 6) ? ctx->pool_size : 6;
@@ -539,7 +537,7 @@ int NicsLU_Analyze(
                                                 bcands[m_i].perm = bp;
                                                 bcands[m_i].status = NICS_ERR_OOM;
                                                 if (bp && nics_compute_ordering_and_cost(bm[m_i], bs, sub_sap, sub_sai, dth, bp, &eh,
-                                                                                         &bcands[m_i].pred_flops, &bcands[m_i].pred_nnz, NULL, 0) == NICS_OK)
+                                                                                         &bcands[m_i].pred_flops, &bcands[m_i].pred_nnz) == NICS_OK)
                                                 {
                                                     bcands[m_i].status = NICS_OK;
                                                 }
@@ -631,7 +629,7 @@ int NicsLU_Analyze(
         else if (ord_mode >= ORDERING_AMD && ord_mode <= ORDERING_AMDF)
         {
             ret = nics_compute_ordering_and_cost(ord_mode, n, sym_ap, sym_ai, dense_thresh, ord_perm,
-                                                 &best_etree_h, &best_flops, &best_nnz, NULL, 0);
+                                                 &best_etree_h, &best_flops, &best_nnz);
             if (ret != NICS_OK)
             {
                 free(sym_ap); free(sym_ai); free(row_match); free(col_match); free(ord_perm);
@@ -693,8 +691,6 @@ int NicsLU_Analyze(
             ctx->par_order_cands = cands;
             ctx->par_order_count = n_cands;
             ctx->par_order_next = 0;
-            ctx->par_use_metric_nnz = use_nnz;
-            { double inf_v = 1e300; uint64_t bits; memcpy(&bits, &inf_v, sizeof(bits)); ctx->par_order_best_bits = bits; }
 
             if (ord_mode == ORDERING_BEST_PARALLEL && ctx->threads_created && ctx->pool_size > 1 && n >= 256)
             {
@@ -1190,6 +1186,25 @@ int NicsLU_ReFactorize(INicsLU inst, const _double_t ax[], int threads)
             return NICS_OK;
         }
         return ret;
+    }
+
+    if (use_t == 1 && !ctx->is_complex && !ctx->mf_valid && !ctx->tail_dense_valid &&
+        ctx->use_flat_lu && ctx->cfg[12] == 0.0 && ctx->cfg[18] <= 0.0)
+    {
+        if (ctx->cdt_csr_state == 0)
+            nics_cdt_build(ctx);
+        if (ctx->cdt_csr_state == 1)
+        {
+            ctx->active_threads = 1;
+            ret = nics_cdt_factor_serial(ctx, csr_ax);
+            if (ret == NICS_OK)
+            {
+                if (ctx->btf_active && ctx->btf_has_f) nics_btf_update_f_values(ctx, csr_ax);
+                if (ctx->cfg[0] != 0.0) ctx->stat[1] = nics_now_sec() - t0;
+                return NICS_OK;
+            }
+            return ret;
+        }
     }
 
     if (!ctx->sns && ctx->sn_count == 0) nics_build_supernodes(ctx);

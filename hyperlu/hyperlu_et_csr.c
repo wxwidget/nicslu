@@ -28,6 +28,7 @@
  */
 
 #include "hyperlu_internal.h"
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -57,6 +58,19 @@ typedef struct
 
 typedef struct
 {
+    _uint_t   n;
+    _uint_t   max_rlen;
+    size_t    total_fmas;
+    int       has_scale;
+    size_t   *tape_row_ptr; /* length n + 1 */
+    uint16_t *tape_off;     /* length total_fmas */
+    uint16_t *b_off;        /* length b_ap[n] */
+    uint32_t *b_map32;      /* length b_ap[n] */
+    double   *b_scale;      /* length b_ap[n] if has_scale else NULL */
+} NicsCDTCSR;
+
+typedef struct
+{
     _uint_t id;
     double  fl;
 } EtSubSort;
@@ -68,6 +82,365 @@ static int cmp_sub_desc(const void *a, const void *b)
     if (fb > fa) return 1;
     if (fb < fa) return -1;
     return 0;
+}
+
+void nics_cdt_free(NicsLUContext *ctx)
+{
+    NicsCDTCSR *cdt;
+    if (!ctx) return;
+    cdt = (NicsCDTCSR *)ctx->cdt_csr;
+    if (!cdt) { ctx->cdt_csr_state = 0; return; }
+    free(cdt->tape_row_ptr);
+    free(cdt->tape_off);
+    free(cdt->b_off);
+    free(cdt->b_map32);
+    free(cdt->b_scale);
+    free(cdt);
+    ctx->cdt_csr = NULL;
+    ctx->cdt_csr_state = 0;
+}
+
+int nics_cdt_build(NicsLUContext *ctx)
+{
+    _uint_t n, k, max_rlen = 0;
+    size_t total_fmas = 0, bnz, tpos = 0;
+    const _uint_t *l_ap, *l_ai, *u_ap, *u_ai, *b_ap, *b_ai, *b_step, *col_to_step, *rperm;
+    const size_t *b_map;
+    const _double_t *rscale, *cscale;
+    NicsCDTCSR *cdt = NULL;
+    uint16_t *col_to_loc = NULL;
+    _uint_t *col_mark = NULL;
+
+    if (!ctx) return NICS_OK;
+    nics_cdt_free(ctx);
+    ctx->cdt_csr_state = -1;
+
+    if (ctx->is_complex || ctx->mf_valid || ctx->tail_dense_valid ||
+        !ctx->use_flat_lu || !ctx->lu_l_ap || !ctx->lu_l_ai ||
+        !ctx->lu_u_ap || !ctx->lu_u_ai || !ctx->b_ap || !ctx->b_ai || !ctx->b_map ||
+        ctx->n == 0 || ctx->nnz > (size_t)0xFFFFFFFFULL)
+        return NICS_OK;
+
+    n = ctx->n;
+    l_ap = ctx->lu_l_ap;
+    l_ai = ctx->lu_l_ai;
+    u_ap = ctx->lu_u_ap;
+    u_ai = ctx->lu_u_ai;
+    b_ap = ctx->b_ap;
+    b_ai = ctx->b_ai;
+    b_step = ctx->b_step;
+    b_map = ctx->b_map;
+    col_to_step = ctx->col_to_step;
+    rperm = ctx->row_perm;
+    rscale = ctx->row_scale;
+    cscale = ctx->col_scale;
+    if (!b_step && !col_to_step) return NICS_OK;
+
+    /* Pass 1: validate row lengths, diagonal placement, topological indices, and FMA cap */
+    for (k = 0; k < n; ++k)
+    {
+        _uint_t ls = l_ap[k], le = l_ap[k + 1];
+        _uint_t us = u_ap[k], ue = u_ap[k + 1];
+        _uint_t l_len, u_len, rlen, p;
+        if (le < ls || ue <= us || u_ai[us] != k) return NICS_OK;
+        l_len = le - ls;
+        u_len = ue - us;
+        if (l_len > 4096U || u_len > 4096U - l_len) return NICS_OK;
+        rlen = l_len + u_len;
+        if (rlen > max_rlen) max_rlen = rlen;
+        for (p = ls; p < le; ++p)
+        {
+            _uint_t j = l_ai[p];
+            if (j >= k || u_ap[j + 1] <= u_ap[j]) return NICS_OK;
+            total_fmas += (size_t)(u_ap[j + 1] - u_ap[j] - 1U);
+            if (total_fmas > 32000000ULL) return NICS_OK;
+        }
+    }
+
+    /* Arithmetic-intensity window:
+     *  - < 1.5 FMAs/nnzLU: rows are too sparse to amortize local buffer + tape reads
+     *  - > 25.0 FMAs/nnzLU: AVX2+FMA supernode panels beat scalar tape updates */
+    {
+        size_t nnzlu = (ctx->nnz_l + ctx->nnz_u > (size_t)n)
+                       ? (ctx->nnz_l + ctx->nnz_u - (size_t)n) : 1U;
+        if (total_fmas > 25ULL * nnzlu) return NICS_OK;
+        if (total_fmas * 2ULL < 3ULL * nnzlu) return NICS_OK;
+    }
+
+    bnz = (size_t)b_ap[n];
+    cdt = (NicsCDTCSR *)calloc(1, sizeof(NicsCDTCSR));
+    if (!cdt) return NICS_OK;
+    cdt->n = n;
+    cdt->max_rlen = max_rlen;
+    cdt->total_fmas = total_fmas;
+    cdt->has_scale = ctx->has_static_scale ? 1 : 0;
+
+    cdt->tape_row_ptr = (size_t *)malloc(((size_t)n + 1U) * sizeof(size_t));
+    cdt->tape_off     = (uint16_t *)malloc((total_fmas ? total_fmas : 1U) * sizeof(uint16_t));
+    cdt->b_off        = (uint16_t *)malloc((bnz ? bnz : 1U) * sizeof(uint16_t));
+    cdt->b_map32      = (uint32_t *)malloc((bnz ? bnz : 1U) * sizeof(uint32_t));
+    if (cdt->has_scale)
+        cdt->b_scale  = (double *)malloc((bnz ? bnz : 1U) * sizeof(double));
+    col_to_loc = (uint16_t *)malloc((size_t)n * sizeof(uint16_t));
+    col_mark   = (_uint_t *)calloc((size_t)n, sizeof(_uint_t));
+    if (!cdt->tape_row_ptr || !cdt->tape_off || !cdt->b_off || !cdt->b_map32 ||
+        (cdt->has_scale && !cdt->b_scale) || !col_to_loc || !col_mark)
+        goto FAIL_ABORT;
+
+    /* Pass 2: compile direct-address local offsets and verify exact closure */
+    for (k = 0; k < n; ++k)
+    {
+        _uint_t ls = l_ap[k], le = l_ap[k + 1], l_len = le - ls;
+        _uint_t us = u_ap[k], ue = u_ap[k + 1], u_len = ue - us;
+        _uint_t bs = b_ap[k], be = b_ap[k + 1];
+        _uint_t mk = k + 1U;
+        _uint_t i, t, p;
+        double rs = (cdt->has_scale && rscale) ? rscale[rperm[k]] : 1.0;
+
+        for (i = 0; i < l_len; ++i)
+        {
+            _uint_t c = l_ai[ls + i];
+            if (col_mark[c] == mk) goto FAIL_ABORT;
+            col_mark[c] = mk;
+            col_to_loc[c] = (uint16_t)i;
+        }
+        for (t = 0; t < u_len; ++t)
+        {
+            _uint_t c = u_ai[us + t];
+            if (col_mark[c] == mk) goto FAIL_ABORT;
+            col_mark[c] = mk;
+            col_to_loc[c] = (uint16_t)(l_len + t);
+        }
+
+        for (p = bs; p < be; ++p)
+        {
+            _uint_t orig_c = b_ai[p];
+            _uint_t sc = b_step ? b_step[p] : col_to_step[orig_c];
+            if (sc >= n || col_mark[sc] != mk) goto FAIL_ABORT;
+            cdt->b_off[p] = col_to_loc[sc];
+            cdt->b_map32[p] = (uint32_t)b_map[p];
+            if (cdt->b_scale)
+            {
+                double cs = cscale ? cscale[orig_c] : 1.0;
+                cdt->b_scale[p] = rs * cs;
+            }
+        }
+
+        cdt->tape_row_ptr[k] = tpos;
+        for (i = 0; i < l_len; ++i)
+        {
+            _uint_t j = l_ai[ls + i];
+            _uint_t q = u_ap[j] + 1U, qe = u_ap[j + 1];
+            for (; q < qe; ++q)
+            {
+                _uint_t c = u_ai[q];
+                uint16_t loc;
+                if (col_mark[c] != mk) goto FAIL_ABORT;
+                loc = col_to_loc[c];
+                if (loc <= (uint16_t)i) goto FAIL_ABORT;
+                cdt->tape_off[tpos++] = loc;
+            }
+        }
+    }
+    cdt->tape_row_ptr[n] = tpos;
+
+    free(col_to_loc);
+    free(col_mark);
+    ctx->cdt_csr = cdt;
+    ctx->cdt_csr_state = 1;
+    return NICS_OK;
+
+FAIL_ABORT:
+    free(col_to_loc);
+    free(col_mark);
+    if (cdt)
+    {
+        free(cdt->tape_row_ptr);
+        free(cdt->tape_off);
+        free(cdt->b_off);
+        free(cdt->b_map32);
+        free(cdt->b_scale);
+        free(cdt);
+    }
+    ctx->cdt_csr = NULL;
+    ctx->cdt_csr_state = -1;
+    return NICS_OK;
+}
+
+static inline int cdt_factor_rows_impl(
+    const NicsLUContext *ctx,
+    const NicsCDTCSR *cdt,
+    const _double_t * __restrict ax,
+    const _uint_t * __restrict rows,
+    _uint_t cnt,
+    int has_scale,
+    _uint_t *sing_row)
+{
+    double rb[4096] __attribute__((aligned(64)));
+    const _uint_t * __restrict l_ap = ctx->lu_l_ap;
+    const _uint_t * __restrict l_ai = ctx->lu_l_ai;
+    _double_t * __restrict l_ax = ctx->lu_l_ax;
+    const _uint_t * __restrict u_ap = ctx->lu_u_ap;
+    _double_t * __restrict u_ax = ctx->lu_u_ax;
+    _double_t * __restrict diag_inv = ctx->diag_inv;
+    const _uint_t * __restrict b_ap = ctx->b_ap;
+    const _uint_t * __restrict rperm = ctx->row_perm;
+    const size_t * __restrict tape_row_ptr = cdt->tape_row_ptr;
+    const uint16_t * __restrict tape_off = cdt->tape_off;
+    const uint16_t * __restrict b_off = cdt->b_off;
+    const uint32_t * __restrict b_map32 = cdt->b_map32;
+    const double * __restrict b_scale = cdt->b_scale;
+
+    for (_uint_t idx = 0; idx < cnt; ++idx)
+    {
+        _uint_t k = rows ? rows[idx] : idx;
+        _uint_t ls = l_ap[k], le = l_ap[k + 1], l_len = le - ls;
+        _uint_t us = u_ap[k], ue = u_ap[k + 1], u_len = ue - us;
+        _uint_t bs = b_ap[k], be = b_ap[k + 1];
+
+        /* Leaf fast-path: zero predecessor rows */
+        if (l_len == 0U)
+        {
+            double piv;
+            if (u_len == 1U && be == bs + 1U)
+            {
+                piv = has_scale ? (b_scale[bs] * ax[b_map32[bs]]) : ax[b_map32[bs]];
+                if (piv == 0.0 || nics_is_bad_double(piv))
+                {
+                    *sing_row = rperm[k];
+                    return (piv == 0.0) ? NICS_ERR_NUM_SINGULAR : NICS_ERR_ABNORMAL_VAL;
+                }
+                u_ax[us] = piv;
+                diag_inv[k] = 1.0 / piv;
+                continue;
+            }
+            if (u_len <= 32U)
+            {
+                for (_uint_t t = 0; t < u_len; ++t) u_ax[us + t] = 0.0;
+            }
+            else
+            {
+                memset(u_ax + us, 0, (size_t)u_len * sizeof(_double_t));
+            }
+            if (has_scale)
+            {
+                for (_uint_t p = bs; p < be; ++p)
+                    u_ax[us + b_off[p]] = b_scale[p] * ax[b_map32[p]];
+            }
+            else
+            {
+                for (_uint_t p = bs; p < be; ++p)
+                    u_ax[us + b_off[p]] = ax[b_map32[p]];
+            }
+            piv = u_ax[us];
+            if (piv == 0.0 || nics_is_bad_double(piv))
+            {
+                *sing_row = rperm[k];
+                return (piv == 0.0) ? NICS_ERR_NUM_SINGULAR : NICS_ERR_ABNORMAL_VAL;
+            }
+            diag_inv[k] = 1.0 / piv;
+            continue;
+        }
+
+        /* General row: L1d-resident local buffer + direct-address update tape */
+        {
+            _uint_t rlen = l_len + u_len;
+            const uint16_t * __restrict toff = tape_off + tape_row_ptr[k];
+            double piv;
+
+            if (rlen <= 32U)
+            {
+                for (_uint_t t = 0; t < rlen; ++t) rb[t] = 0.0;
+            }
+            else
+            {
+                memset(rb, 0, (size_t)rlen * sizeof(double));
+            }
+
+            if (has_scale)
+            {
+                for (_uint_t p = bs; p < be; ++p)
+                    rb[b_off[p]] = b_scale[p] * ax[b_map32[p]];
+            }
+            else
+            {
+                for (_uint_t p = bs; p < be; ++p)
+                    rb[b_off[p]] = ax[b_map32[p]];
+            }
+
+            for (_uint_t i = 0; i < l_len; ++i)
+            {
+                _uint_t p = ls + i;
+                _uint_t j = l_ai[p];
+                double lkj = rb[i] * diag_inv[j];
+                _uint_t q = u_ap[j] + 1U;
+                _uint_t uc = u_ap[j + 1] - q;
+                l_ax[p] = lkj;
+                if (lkj != 0.0)
+                {
+                    const _double_t * __restrict ux = u_ax + q;
+                    _uint_t t = 0;
+                    for (; t + 3U < uc; t += 4U)
+                    {
+                        rb[toff[t]]      -= lkj * ux[t];
+                        rb[toff[t + 1U]] -= lkj * ux[t + 1U];
+                        rb[toff[t + 2U]] -= lkj * ux[t + 2U];
+                        rb[toff[t + 3U]] -= lkj * ux[t + 3U];
+                    }
+                    for (; t < uc; ++t)
+                        rb[toff[t]] -= lkj * ux[t];
+                }
+                toff += uc;
+            }
+
+            piv = rb[l_len];
+            if (piv == 0.0 || nics_is_bad_double(piv))
+            {
+                *sing_row = rperm[k];
+                return (piv == 0.0) ? NICS_ERR_NUM_SINGULAR : NICS_ERR_ABNORMAL_VAL;
+            }
+            diag_inv[k] = 1.0 / piv;
+            if (u_len <= 16U)
+            {
+                for (_uint_t t = 0; t < u_len; ++t) u_ax[us + t] = rb[l_len + t];
+            }
+            else
+            {
+                memcpy(u_ax + us, rb + l_len, (size_t)u_len * sizeof(_double_t));
+            }
+        }
+    }
+    return NICS_OK;
+}
+
+static int cdt_factor_row_list(
+    const NicsLUContext *ctx,
+    const _double_t * __restrict ax,
+    const _uint_t * __restrict rows,
+    _uint_t cnt,
+    _uint_t *sing_row)
+{
+    const NicsCDTCSR *cdt = (const NicsCDTCSR *)ctx->cdt_csr;
+    if (cdt->has_scale)
+        return cdt_factor_rows_impl(ctx, cdt, ax, rows, cnt, 1, sing_row);
+    return cdt_factor_rows_impl(ctx, cdt, ax, rows, cnt, 0, sing_row);
+}
+
+int nics_cdt_factor_serial(NicsLUContext *ctx, const _double_t *ax)
+{
+    _uint_t sr = 0;
+    int rc = cdt_factor_row_list(ctx, ax, NULL, ctx->n, &sr);
+    if (rc != NICS_OK)
+    {
+        ctx->stat[18] = (double)sr;
+        return rc;
+    }
+    ctx->sn_dirty = 0;
+    ctx->mf_dirty = 0;
+    ctx->tail_dense_dirty = 0;
+    ctx->det_valid = 0;
+    ctx->stat[15] += 1.0;
+    return NICS_OK;
 }
 
 void nics_et_free(NicsLUContext *ctx)
@@ -508,88 +881,44 @@ int nics_et_factor(NicsLUContext *ctx, const _double_t *ax, int threads, int che
  * Zero-Accumulator Parallel Triangular Solve (ET-Solve)
  * ============================================================================ */
 
-static inline void et_solve_l_rows_fused(
-    const NicsLUContext *ctx, const _double_t * __restrict b, double * __restrict y,
+static inline void et_solve_l_rows(
+    const NicsLUContext *ctx, double * __restrict y,
     const _uint_t * __restrict rows, _uint_t cnt)
 {
     const _uint_t * __restrict l_ap = ctx->lu_l_ap;
     const _uint_t * __restrict l_ai = ctx->lu_l_ai;
     const _double_t * __restrict l_ax = ctx->lu_l_ax;
-    const _uint_t * __restrict rp = ctx->row_perm;
-    const _double_t * __restrict rs = ctx->row_scale;
-    if (rs)
+    for (_uint_t idx = 0; idx < cnt; ++idx)
     {
-        for (_uint_t idx = 0; idx < cnt; ++idx)
-        {
-            _uint_t k = rows[idx];
-            _uint_t r = rp[k];
-            _uint_t p = l_ap[k], pe = l_ap[k + 1];
-            double sum = rs[r] * b[r];
-            for (; p + 3U < pe; p += 4U)
-                sum -= l_ax[p] * y[l_ai[p]] + l_ax[p + 1U] * y[l_ai[p + 1U]]
-                     + l_ax[p + 2U] * y[l_ai[p + 2U]] + l_ax[p + 3U] * y[l_ai[p + 3U]];
-            for (; p < pe; ++p) sum -= l_ax[p] * y[l_ai[p]];
-            y[k] = sum;
-        }
-    }
-    else
-    {
-        for (_uint_t idx = 0; idx < cnt; ++idx)
-        {
-            _uint_t k = rows[idx];
-            _uint_t p = l_ap[k], pe = l_ap[k + 1];
-            double sum = b[rp[k]];
-            for (; p + 3U < pe; p += 4U)
-                sum -= l_ax[p] * y[l_ai[p]] + l_ax[p + 1U] * y[l_ai[p + 1U]]
-                     + l_ax[p + 2U] * y[l_ai[p + 2U]] + l_ax[p + 3U] * y[l_ai[p + 3U]];
-            for (; p < pe; ++p) sum -= l_ax[p] * y[l_ai[p]];
-            y[k] = sum;
-        }
+        _uint_t k = rows[idx];
+        _uint_t p = l_ap[k], pe = l_ap[k + 1];
+        double sum = y[k];
+        for (; p + 3U < pe; p += 4U)
+            sum -= l_ax[p] * y[l_ai[p]] + l_ax[p + 1U] * y[l_ai[p + 1U]]
+                 + l_ax[p + 2U] * y[l_ai[p + 2U]] + l_ax[p + 3U] * y[l_ai[p + 3U]];
+        for (; p < pe; ++p) sum -= l_ax[p] * y[l_ai[p]];
+        y[k] = sum;
     }
 }
 
-static inline void et_solve_u_rows_rev_fused(
-    const NicsLUContext *ctx, double * __restrict y, _double_t * __restrict x,
+static inline void et_solve_u_rows_rev(
+    const NicsLUContext *ctx, double * __restrict y,
     const _uint_t * __restrict rows, _uint_t cnt)
 {
     const _uint_t * __restrict u_ap = ctx->lu_u_ap;
     const _uint_t * __restrict u_ai = ctx->lu_u_ai;
     const _double_t * __restrict u_ax = ctx->lu_u_ax;
     const _double_t * __restrict dinv = ctx->diag_inv;
-    const _uint_t * __restrict cp = ctx->col_perm;
-    const _double_t * __restrict cs = ctx->col_scale;
-    if (cs)
+    for (_uint_t idx = cnt; idx > 0; )
     {
-        for (_uint_t idx = cnt; idx > 0; )
-        {
-            _uint_t k = rows[--idx];
-            _uint_t p = u_ap[k] + 1U, pe = u_ap[k + 1];
-            double sum = y[k];
-            for (; p + 3U < pe; p += 4U)
-                sum -= u_ax[p] * y[u_ai[p]] + u_ax[p + 1U] * y[u_ai[p + 1U]]
-                     + u_ax[p + 2U] * y[u_ai[p + 2U]] + u_ax[p + 3U] * y[u_ai[p + 3U]];
-            for (; p < pe; ++p) sum -= u_ax[p] * y[u_ai[p]];
-            double yk = sum * dinv[k];
-            _uint_t c = cp[k];
-            y[k] = yk;
-            x[c] = cs[c] * yk;
-        }
-    }
-    else
-    {
-        for (_uint_t idx = cnt; idx > 0; )
-        {
-            _uint_t k = rows[--idx];
-            _uint_t p = u_ap[k] + 1U, pe = u_ap[k + 1];
-            double sum = y[k];
-            for (; p + 3U < pe; p += 4U)
-                sum -= u_ax[p] * y[u_ai[p]] + u_ax[p + 1U] * y[u_ai[p + 1U]]
-                     + u_ax[p + 2U] * y[u_ai[p + 2U]] + u_ax[p + 3U] * y[u_ai[p + 3U]];
-            for (; p < pe; ++p) sum -= u_ax[p] * y[u_ai[p]];
-            double yk = sum * dinv[k];
-            y[k] = yk;
-            x[cp[k]] = yk;
-        }
+        _uint_t k = rows[--idx];
+        _uint_t p = u_ap[k] + 1U, pe = u_ap[k + 1];
+        double sum = y[k];
+        for (; p + 3U < pe; p += 4U)
+            sum -= u_ax[p] * y[u_ai[p]] + u_ax[p + 1U] * y[u_ai[p + 1U]]
+                 + u_ax[p + 2U] * y[u_ai[p + 2U]] + u_ax[p + 3U] * y[u_ai[p + 3U]];
+        for (; p < pe; ++p) sum -= u_ax[p] * y[u_ai[p]];
+        y[k] = sum * dinv[k];
     }
 }
 
@@ -598,39 +927,66 @@ void nics_et_solve_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws)
     NicsETCSR *et = (NicsETCSR *)ctx->et_csr;
     int tid = ws->tid, nth = (int)et->n_act;
     if (tid >= nth) return;
+    _uint_t n = et->n;
     double * __restrict y = ctx->solve_y;
     const double * __restrict b = et->solve_b;
     double * __restrict x = et->solve_x;
+    const _uint_t * __restrict rp = ctx->row_perm;
+    const _uint_t * __restrict cp = ctx->col_perm;
+    const _double_t * __restrict rs = ctx->row_scale;
+    const _double_t * __restrict cs = ctx->col_scale;
 
-    /* 1. Fused permute/scale + forward L on independent subtree buckets (ZERO atomics!) */
+    /* 1. Parallel permute & scale RHS */
+    {
+        _uint_t k0 = ((_uint_t)tid * n) / (_uint_t)nth;
+        _uint_t k1 = ((_uint_t)(tid + 1) * n) / (_uint_t)nth;
+        if (rs)
+            for (_uint_t k = k0; k < k1; ++k) { _uint_t r = rp[k]; y[k] = rs[r] * b[r]; }
+        else
+            for (_uint_t k = k0; k < k1; ++k) y[k] = b[rp[k]];
+    }
+    nics_fast_barrier_wait(&et->bar_cnt, &et->bar_gen, &et->bar_waiters, nth);
+
+    /* 2. Parallel forward L on independent subtree buckets (ZERO atomics, ZERO spine accumulators!) */
     for (;;)
     {
         _uint_t bkt = __atomic_fetch_add(&et->sub_next, 1U, __ATOMIC_RELAXED);
         if (bkt >= et->n_sub) break;
         _uint_t s0 = et->sub_off[bkt], s1 = et->sub_off[bkt + 1];
-        et_solve_l_rows_fused(ctx, b, y, et->sub_rows + s0, s1 - s0);
+        et_solve_l_rows(ctx, y, et->sub_rows + s0, s1 - s0);
     }
     nics_fast_barrier_wait(&et->bar_cnt, &et->bar_gen, &et->bar_waiters, nth);
 
-    /* 2. Thread 0 solves tiny top spine (fused L_spine forward + U_spine backward + unpermute/unscale) */
+    /* 3. Thread 0 solves tiny top spine (L_spine forward + U_spine backward) */
     if (tid == 0)
     {
         if (et->n_spine > 0)
         {
-            et_solve_l_rows_fused(ctx, b, y, et->spine_rows, et->n_spine);
-            et_solve_u_rows_rev_fused(ctx, y, x, et->spine_rows, et->n_spine);
+            et_solve_l_rows(ctx, y, et->spine_rows, et->n_spine);
+            et_solve_u_rows_rev(ctx, y, et->spine_rows, et->n_spine);
         }
         __atomic_store_n(&et->sub_next, 0, __ATOMIC_RELAXED);
     }
     nics_fast_barrier_wait(&et->bar_cnt, &et->bar_gen, &et->bar_waiters, nth);
 
-    /* 3. Fused backward U + unpermute/unscale on independent subtree buckets (read-only y[spine]) */
+    /* 4. Parallel backward U on independent subtree buckets (reverse order, read-only y[spine]) */
     for (;;)
     {
         _uint_t bkt = __atomic_fetch_add(&et->sub_next, 1U, __ATOMIC_RELAXED);
         if (bkt >= et->n_sub) break;
         _uint_t s0 = et->sub_off[bkt], s1 = et->sub_off[bkt + 1];
-        et_solve_u_rows_rev_fused(ctx, y, x, et->sub_rows + s0, s1 - s0);
+        et_solve_u_rows_rev(ctx, y, et->sub_rows + s0, s1 - s0);
+    }
+    nics_fast_barrier_wait(&et->bar_cnt, &et->bar_gen, &et->bar_waiters, nth);
+
+    /* 5. Parallel unpermute & unscale */
+    {
+        _uint_t k0 = ((_uint_t)tid * n) / (_uint_t)nth;
+        _uint_t k1 = ((_uint_t)(tid + 1) * n) / (_uint_t)nth;
+        if (cs)
+            for (_uint_t k = k0; k < k1; ++k) { _uint_t c = cp[k]; x[c] = cs[c] * y[k]; }
+        else
+            for (_uint_t k = k0; k < k1; ++k) x[cp[k]] = y[k];
     }
 }
 

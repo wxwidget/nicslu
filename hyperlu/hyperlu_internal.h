@@ -389,7 +389,6 @@ typedef struct NicsLUContext
     int              par_order_count;
     int              par_order_next;
     int              par_use_metric_nnz;
-    _Alignas(64) uint64_t par_order_best_bits;
     _uint_t          par_dense_thresh;
     _uint_t         *par_sym_ap;
     _uint_t         *par_sym_ai;
@@ -476,6 +475,10 @@ typedef struct NicsLUContext
 
     /* Memory accounting helper */
     size_t misc_mem_bytes;
+
+    /* Compiled direct-address local-row refactor tape (hyperlu_et_csr.c) */
+    void            *cdt_csr;
+    int              cdt_csr_state; /* 0 = unbuilt, 1 = valid, -1 = ineligible/failed */
 } NicsLUContext;
 
 /* Inline helpers */
@@ -569,11 +572,9 @@ int  nics_build_sym_pattern(_uint_t n, const _uint_t *ap, const _uint_t *ai,
                             _uint_t **out_ap, _uint_t **out_ai);
 int  nics_compute_ordering(int method, _uint_t n, const _uint_t *sym_ap, const _uint_t *sym_ai,
                            _uint_t dense_thresh, _uint_t *perm);
-#define NICS_ERR_PRUNED (-20)
 int  nics_compute_ordering_and_cost(int method, _uint_t n, const _uint_t *sym_ap, const _uint_t *sym_ai,
                                     _uint_t dense_thresh, _uint_t *perm,
-                                    _uint_t *out_etree_h, double *out_flops, double *out_nnz,
-                                    const uint64_t *prune_best_bits, int prune_use_nnz);
+                                    _uint_t *out_etree_h, double *out_flops, double *out_nnz);
 int  nics_estimate_ordering_cost(_uint_t n, const _uint_t *sym_ap, const _uint_t *sym_ai,
                                  const _uint_t *perm,
                                  _uint_t *out_etree_h, double *out_flops, double *out_nnz);
@@ -658,6 +659,9 @@ int  nics_et_factor(NicsLUContext *ctx, const _double_t *ax, int threads, int ch
 void nics_et_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws);
 int  nics_et_solve(NicsLUContext *ctx, const _double_t *b, _double_t *x);
 void nics_et_solve_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws);
+int  nics_cdt_build(NicsLUContext *ctx);
+void nics_cdt_free(NicsLUContext *ctx);
+int  nics_cdt_factor_serial(NicsLUContext *ctx, const _double_t *ax);
 
 /* Parallel dispatcher (nicslu_parallel.c) */
 int  nics_parallel_dispatch(NicsLUContext *ctx, NicsJobType job);

@@ -149,7 +149,7 @@ int nics_solve_real(NicsLUContext *ctx, const _double_t *b, _double_t *x)
     const _double_t * __restrict u_ax = ctx->lu_u_ax;
     const _double_t * __restrict dinv = ctx->diag_inv;
     const _int_t * __restrict row_to_sn = ctx->row_to_sn;
-    const NicsSupernode *sns = ctx->sns;
+    const NicsSupernode *sns = ctx->sn_dirty ? ctx->sns : NULL;
 
     /* Permute & scale RHS: y[k] = dyn_rscale[k] * row_scale[rp[k]] * b[rp[k]] */
     for (k = 0; k < n; ++k)

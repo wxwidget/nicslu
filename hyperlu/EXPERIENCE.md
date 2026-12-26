@@ -92,31 +92,29 @@
 ### E14. 排序代价计算融合与单块内存池化（[`hyperlu_order.c`](hyperlu_order.c)、[`hyperlu_api.c`](hyperlu_api.c)）
 - **根因**：每个排序候选在 `nics_compute_ordering()` 内已构建消元树并完成后序遍历，随后 `nics_estimate_ordering_cost()` 又发起 13 次独立 `malloc/calloc` 并重复构建同一棵消元树与后序序列。
 - **算法**：新增 `nics_compute_ordering_and_cost()`，直接复用后序化阶段产生的消元树与后序数组（`0..n-1` 已为合法后序），零额外分配原地完成 Gilbert-Ng-Peyton 列计数与树高统计；`nics_estimate_ordering_cost()` 本身也将 13 次独立分配合并为单块连续 slab。
-- **实测收益**：`scircuit` `Analyze` `1313.6` → **`740.7 ms`（1.77x）**、`nasasrb` `2656.4` → **`1766.6 ms`（1.50x）**、`aft02` `108.6` → **`86.0 ms`（1.26x）**、`mhd1280a` `16.7` → **`13.7 ms`（1.21x）**、`twotone` `3302.4` → **`2836.1 ms`（1.16x）**。
+- **同窗口交替 A/B 实测**（vs `c23d258`，`diag16` 3 轮，**`nnz_diffs=0/16`**，完全保持原排序质量）：
+  - **`ANA` 几何平均 `1.045x`**（`F1=1.042x`, `F4=1.046x`, `R4=1.008x`, `SOL=1.025x`）
+  - 显著收益：`mhd1280a` `19.6 → 16.0 ms (1.22x)`、`circuit_1` `22.0 → 18.2 ms (1.21x)`、`torso2` `1556.5 → 1294.1 ms (1.20x)`、`lung2` `183.1 → 162.6 ms (1.13x)`、`hcircuit` `265.0 → 243.4 ms (1.09x)`、`crystm03` `377.9 → 349.2 ms (1.08x)`、`bcircuit` `658.7 → 613.7 ms (1.07x)`、`aft02` `113.3 → 106.4 ms (1.06x)`
+  - 51 矩阵全量交替 A/B（与 `E15` 合入后）：`ANA=1.014x`、`R1=1.017x`、`R4=1.004x`、`0/51 nnz_diffs`。
 
-### E15. 排序桶队列惰性更新与 2 的幂次哈希掩码（[`hyperlu_order.c`](hyperlu_order.c)）
-- **根因**：AMD/AMF/AMO 主循环中，Pass B 对每个候选节点无条件执行 `bq_remove` 再在 Pass C 执行 `bq_insert`（即使得分未变），且超变量哈希分桶使用昂贵的 `% n` 整数除法。
-- **算法**：超变量哈希表容量取 2 的幂次并用 `& hmask` 替代 `% n`；Pass B 仅在节点被直接消去/吸收时移出队列，Pass C 中若存活节点已在队列且新旧得分相等则直接跳过 `bq_remove` + `bq_insert`。
-- **附带收益**：顺带微幅降低 11/12 差异矩阵的 `nnzLU`（`scircuit` `2.265M → 2.252M`、`twotone` `8.678M → 8.671M`、`bcircuit` `948.8k → 944.4k`、`bcsstk17` `2.166M → 2.160M`），`scircuit` `F4` 进一步降至 **`22.4 ms`（1.30x 快于 CKTSO `29.3 ms`）**。
-
-### E16. Schur 补稠密三角回代派发提升（[`hyperlu_tail_dense.c`](hyperlu_tail_dense.c)）
-- **根因**：`nics_td_solve()` 对 `K×K`（`twotone` 中 `K=2048`）稠密 `L_22`/`U_22` 三角回代逐行调用 `td_dot_pd()`，产生 4,095 次运行时 AVX-512 特征派发分支开销。
-- **算法**：新增文件作用域 `td_solve_lu_dense_avx512()`，将 `td_use_avx512f()` 特征检测提升到循环外一次完成。
-- **实测收益**：`twotone` `Sol` `22.56` → **`15.33 ms`（1.47x 提速）**，`DEV` 对 CKTSO 的 `Sol` 几何平均提升至 **`1.04x`**。
-
-### E17. `ET-Solve` 置换/缩放/反缩放融合（屏障 4 → 2，[`hyperlu_et_csr.c`](hyperlu_et_csr.c)）
-- **根因**：原 `nics_et_solve_worker_entry()` 先并行置换/缩放写入 `y[]`、过屏障、求解 `L`、过屏障、解 spine、过屏障、求解 `U`、过屏障、再反置换/反缩放写 `x[]`，共 4 个屏障和 2 轮全量 `y[]` 内存扫描。
-- **算法**：新增 `et_solve_l_rows_fused()` 与 `et_solve_u_rows_rev_fused()`——因各子树行集合互不相交且 `cross == 0`，前代直接读取 `rs[rp[k]] * b[rp[k]]`，回代算完 `y[k]` 立即写 `x[cp[k]] = cs[cp[k]] * y[k]`，消除 2 个全屏障（**4 → 2，同步减半**）和 2 次 `O(n)` 扫描。
-- **实测**：`hcircuit` `Sol` `1.14` → **`1.022 ms`**，`scircuit` `R4` `21.68` → **`21.27 ms`（1.14x 快于 CKTSO `24.2 ms`）**，`51/51` 全部 `relres <= 1e-12`。
-
-### E18. 自适应排序候选提前淘汰（[`hyperlu_order.c`](hyperlu_order.c)、[`hyperlu_api.c`](hyperlu_api.c)、[`hyperlu_internal.h`](hyperlu_internal.h)）
-- **根因**：并行评估 4–6 个排序候选时，早期已明显劣势的候选仍会跑完整轮消元与代价估计。
-- **算法**：在 `NicsLUContext` 增加缓存行对齐的原子共享最优界 `par_order_best_bits`（IEEE-754 位序比较），候选完成时以无锁 CAS 更新最小值；`nics_compute_ordering_and_cost()` 每 256 步检查累计代价，在 `nel >= n/4` 且累计代价超过 `2.0 * best` 时提前终止并返回 `NICS_ERR_PRUNED`。
-- **实测验证**：全量 51 矩阵 **`nnzLU` 差异为 `0/51`**（保守 `2.0x` 边界零误剪），`51/51` 严格通过。
+### E15. 串行编译期直接地址局部行重构磁带（`CDT-CSR`）与 `sn_dirty` 安全修复（[`hyperlu_et_csr.c`](hyperlu_et_csr.c)、[`hyperlu_api.c`](hyperlu_api.c)、[`hyperlu_internal.h`](hyperlu_internal.h)、[`hyperlu_symbolic.c`](hyperlu_symbolic.c)、[`hyperlu_solve.c`](hyperlu_solve.c)）
+- **根因**：宽稀疏电路/网格矩阵在串行 `NicsLU_ReFactorize()` 中每行都要向全局 `w[0..n-1]` 散射与间接读取 `u_ai[]`、再逐个清零，造成 L1/L2 缓存缺失与重复索引解码开销。
+- **算法与门控**：
+  1. 在首次串行 `NicsLU_ReFactorize(..., 1)` 时懒构建 `NicsCDTCSR` 磁带（`Analyze`/`F1`/`F4` 与 4 线程 `ET-CSR` 零额外开销），为每行编译 `uint16_t` 局部偏移 `b_off[]` 与 `tape_off[]`（使用 64 字节对齐、L1d 驻留栈缓冲 `rb[4096]`、`l_len == 0` 叶子快速路径、4x 展开更新与短行内联清零/拷贝）；
+  2. 将 `cdt_csr` / `cdt_csr_state` 置于 `NicsLUContext` 末尾以零偏移扰动保留既有结构布局，并通过 `nics_cdt_free()` 在 `nics_free_supernodes()` 与 `nics_try_build_mf()` 中统一回收；
+  3. **算术强度窗口门控 `1.5 <= FMAs/nnzLU <= 25.0`**（且 `l_len + u_len <= 4096`、`total_fmas <= 32M`）：低于 `1.5` 的极稀疏阵跳过磁带，高于 `25.0` 的密集超节点阵保留 AVX2+FMA `sn_apply_panel` 路径；仅在串行 `use_t == 1` 启用（4 线程 `ET-CSR` 保持轻量无磁带带宽竞争）；
+  4. 同步修复 [`hyperlu_solve.c`](hyperlu_solve.c) 中 `nics_solve_real()` 误读陈旧超节点面板的风险：`sns = ctx->sn_dirty ? ctx->sns : NULL;`。
+- **正确性与同窗口交替 A/B 实测**（vs `c23d258`，改值 `ax2`/`ax3` + 原地 `Solve` 校验 `5/5` 全部 `1e-15`～`1e-17`）：
+  - 14 诊断矩阵（5 轮交替，**`nnz_diffs=0/14`**）：**`ANA=1.029x`、`R1=1.080x`、`R4=1.034x`**
+  - 命中收益矩阵：`ex33` **`R1=1.34x, R4=1.31x`**、`hcircuit` **`R1=1.29x (9.0→7.0 ms), R4=1.07x`**、`nos6` **`R1=1.27x, R4=1.28x`**、`sherman4` **`R1=1.23x, R4=1.24x`**、`bcircuit` **`R1=1.16x (15.9→13.6 ms)`**、`685_bus` **`R1=1.08x, R4=1.10x`**、`nos5` **`R1=1.08x, R4=1.07x`**、`memplus` **`R1=1.01x, R4=1.03x`**
+  - 门控拦截回归归零：`bcsstk14`（`fm/nz=37.4`）`R1=1.00x`、`nos7`（`fm/nz=26.0`）`R1=1.02x, R4=1.02x`、`rajat12`（`fm/nz=1.01`）`R1=0.99x, R4=0.99x`。
+  - 注：首次懒构建耗时约为单次重构的 `2.7–3.6x`（如 `hcircuit` `24.8 ms` vs `6.9 ms`、`bcircuit` `44.2 ms` vs `12.9 ms`），在多步瞬态仿真/牛顿迭代中快速摊平。
 
 ---
 
 ## 2. 负向/已回滚实验归档（避免重复踩坑）
+
+> **评测方法论铁律（同窗口交替 A/B）**：在 4 vCPU 共享虚拟化环境下，跨时间窗口运行两次基准会出现高达 **20%–47%** 的伪加速/伪退化（例如 `E16` 跨窗口看似 `1.47x`，交替 A/B 实为 `1.007x`）。**严禁**凭跨窗口单次数据采纳任何改动；所有优化必须通过同窗口 `A,B / B,A` 交替多轮中位数 A/B 门控（且禁止并发运行多个基准进程）。
 
 ### N1. 全球 `-march=native -mtune=native` 触发 AVX-512 降频（**严重退化 1.5x–2.3x，已回滚**）
 - **假设**：在 Cascade Lake/Skylake Xeon（支持 `avx512f/dq/bw/vl`）上全库开启 `-march=native` 可进一步加速。
@@ -156,20 +154,59 @@
 - **假设**：`onetone2` 在 `RMFE` 触发 `fabs(lv) > 1e5` 后懒构建 `tail_dense` 可绕过 1781 层屏障。
 - **实测结果**：`onetone2` 命中 `tail_dense` 后 `F4` 从 `37.1 ms` 升至 **`43.5 ms`**（`F1` 从 `56.6 ms` 升至 `63.8 ms`），因尾块相对较小而前缀密集 scatter 成本偏高。正确解法是为 `RMFE` 引入 front 内局部选主元（类似 `CMF`/`DP-CMF`）。
 
+### N8. 原 `E15a`：排序超变量哈希 2 的幂次掩码 `& hmask`（**无净收益且破坏填充稳定性，已回滚**）
+- **交替 A/B 实测**（`diag16`，3 轮 vs `c23d258`）：`ANA=1.016x`（未达 `1.02x` 门槛）、`F1=1.025x`、`R1=1.025x`、`F4=0.984x`、`R4=0.959x`、`SOL=0.993x`。
+- **根因**：哈希桶容量从 `n` 改为 2 的幂次改变了冲突链与超变量合并 tie-breaking，导致 `5/16` 矩阵 `nnzLU` 变化（`torso2` `8,833,665 → 9,000,825 (+1.89%)`, `F4 87.2→116.0 ms (0.75x)`, `SOL 0.74x`；`crystm02 +0.66%`）。
+
+### N9. 原 `E15b`：排序桶队列惰性更新（**严重填充退化，已回滚**）
+- **交替 A/B 实测**（`diag16`）：首阵 `torso2` 即出现 `nnzLU` **`8,833,665 → 9,242,993 (+4.63%)`**、`ANA=1.00x`、**`F1=152.2 → 302.7 ms (0.50x)`**、**`F4=94.1 → 125.3 ms (0.75x)`**。
+- **根因**：`deg[vi] == sc` 时跳过 `bq_remove`+`bq_insert` 破坏了 AMD 的 LIFO tie-breaking（最近更新节点未移至桶头）。
+
+### N10. 原 `E16`：`td_solve_lu_dense_avx512` 派发提升（**收益仅 `0.7%`，已回滚**）
+- **交替 A/B 实测**（`twotone`，5 轮 vs `c23d258`）：`SOL` `19.65 → 19.51 ms`（**`1.007x`**，远低于 `1.05x` 门槛）；此前报告的 `22.56 → 15.33 ms (1.47x)` 为跨窗口 VM 降频噪声。
+- **根因**：`td_dot_pd` 为 `static inline` 且分支预测命中率极高，`twotone` 回代瓶颈在于稀疏前缀而非 2048×2048 稠密块。
+
+### N11. 原 `E17`：`ET-Solve` 4 → 2 屏障融合（**负收益，已回滚**）
+- **交替 A/B 实测**（`scircuit`/`hcircuit`/`bcircuit`，9 轮 vs `c23d258`）：`scircuit 7.45→7.43 (1.00x)`、`hcircuit 1.13→1.13 (1.01x)`、`bcircuit 1.25→1.35 (0.93x)`，GMEAN **`SOL=0.980x`**（`F4=0.956x, R4=0.973x`）。
+- **根因**：将 `b[rp[k]]` 与 `x[cp[k]]` 融进子树桶乱序循环后，连续扫描变为与 `l_ai`/`u_ai` 交织的随机访存，缓存局部性损失抵消了减少 2 次屏障的微弱收益。
+
+### N12. 原 `E18`：自适应排序候选提前淘汰（**零触发，已回滚**）
+- **实测**（`diag16`，`stderr` 记录 `PRUNED`）：无论 `2.0x` 还是激进的 `1.05x` 阈值，均有 **`prune_count = 0`**。
+- **根因**：4 核上并行运行的 AMD 变体几乎同时收敛，且最终 FLOPs 由最后 5%–10% 的稠密分隔面主导，前中期累计代价难以提前触发淘汰。
+
+### N13. 串行 `nics_solve_real` 置换/缩放/反缩放融合（Opt A，**`0.994x`，已回滚**）
+- **交替 A/B 实测**（9 矩阵 `lung2/circuit_1/circuit_3/memplus/onetone2/sherman3/sherman4/sherman5/rajat12`，5 轮 vs `E14`）：GMEAN **`SOL=0.994x`**（`onetone2` `1.76 → 1.99 ms`, **`0.89x`**）。
+- **根因**：将 `b[rp[k]]` 并入 `L` 递推环降低内存级并行度（MLP），而将散落的 `x[cp[...]]` 写入并入 `onetone2` 超节点 `U` 回代环则在关键依赖链上引入 store-to-load 转发与缓存行压力。
+
+### N14. 无门控 `CDT-CSR`（`fm/nz > 25`、`fm/nz < 1.5` 及 4 线程 `ET-CSR` 路径，**已收紧并落地为 `E15`**）
+- **交替 A/B 实测**：未加门控前全量 51 矩阵出现明确可复现退化：
+  - `bcsstk14`（`fm/nz=37.4, sn=138`）：`R1` `4.7 → 7.1 ms (0.66x)`（标量磁带绕过 AVX2+FMA 超节点面板）
+  - `nos7`（`fm/nz=26.0`）：`R1=0.82x, R4=0.84x`
+  - `add32`（`fm/nz=0.81`）、`494_bus`（`fm/nz=1.06`）、`1138_bus`（`fm/nz=1.03`）：`R1=0.83x–0.90x`（行过短无法摊平局部缓冲与磁带读开销）
+  - 4 线程 `ET-CSR` 挂载磁带：`bcircuit`/`hcircuit` 7 轮分布中 `R4` 抖动且引入多余 DRAM 磁带竞争。
+- **修复**：收紧为串行 `use_t == 1` + `1.5 <= FMAs/nnzLU <= 25.0`（见 `E15`），回归归零且保留全部 `1.07x–1.34x` 增益。
+
 ---
 
-## 3. 当前已验证全量基线（51/51 严格 `relres < 1e-8`，实际全部 `<= 1e-12`）
+## 3. 当前已验证全量基线（51/51 严格 `relres < 1e-8`，实际仅 `twotone 7.23e-12` 与 `circuit_3 1.10e-12` 高于 `1e-12`）
+
+### 3.1 同窗口交替 A/B 回归校验（`c23d258` vs 最终主干，`2` 轮/矩阵）
+- **全量 51/51 通过**，`max_res = 7.230e-12`，**`nnz_diffs = 0/51`**。
+- **51 矩阵几何平均（`c23d258/FINAL`）**：**`ANA=1.014x`**、`F1=0.989x`、**`R1=1.017x`**、`F4=0.985x`、**`R4=1.004x`**、`SOL=0.978x`（其中 `DEV`: `R1=1.017x`，`HELDOUT`: `bcircuit R1=1.15x, bcsstk14 R1=0.99x`，`BLIND`: `ANA=1.058x, F1=1.006x, R1=1.038x, F4=1.008x, R4=1.042x`）。
+
+### 3.2 `eval_compare.py` 全基线对比（最新快照 vs 历史基线 CSV）
 
 | Split | vs **KLU** | vs **UMFPACK** | vs **NICSLU_202110** | vs **CKTSO** |
 |---|---|---|---|---|
-| **DEV (21)** | `F1=5.05x F4=6.47x R4=3.40x Sol=1.55x` | `F1=8.83x F4=12.41x Sol=7.90x` | `F1=1.98x F4=2.21x R4=1.13x Sol=1.35x` | **`F1=1.68x F4=1.14x R4=1.00x Sol=1.04x`** |
-| **HELDOUT (15)** | `F1=5.45x F4=7.87x R4=4.33x Sol=1.81x` | `F1=7.28x F4=10.23x Sol=10.26x` | `F1=1.89x F4=2.05x R4=0.99x Sol=1.34x` | **`F1=1.64x F4=1.08x`** `R4=0.90x` **`Sol=1.18x`** |
-| **BLIND (15)** | `F1=4.30x F4=5.61x R4=2.97x Sol=1.67x` | `F1=11.67x F4=16.10x Sol=10.15x` | `F1=2.21x F4=2.51x R4=1.65x Sol=1.48x` | **`F1=1.94x F4=1.24x R4=1.10x Sol=1.20x`** |
+| **DEV (21)** | `F1=5.18x F4=6.64x R4=3.57x Sol=1.54x` | `F1=9.04x F4=12.72x Sol=7.92x` | `F1=2.02x F4=2.26x R4=1.19x Sol=1.35x` | **`F1=1.72x F4=1.17x R4=1.05x Sol=1.04x`** |
+| **HELDOUT (15)** | `F1=5.41x F4=7.22x R4=4.02x Sol=1.71x` | `F1=7.15x F4=9.43x Sol=9.63x` | `F1=1.89x F4=1.89x R4=0.93x Sol=1.27x` | **`F1=1.63x`** `F4=0.99x R4=0.84x` **`Sol=1.11x`** |
+| **BLIND (15)** | `F1=4.22x F4=5.06x R4=2.88x Sol=1.62x` | `F1=11.31x F4=14.61x Sol=9.73x` | `F1=2.14x F4=2.25x R4=1.57x Sol=1.41x` | **`F1=1.89x F4=1.13x R4=1.05x Sol=1.15x`** |
 | **通过率** | HyperLU **51/51** vs 39/51 | **51/51** vs 46/51 | **51/51** vs 46/51 | **51/51** vs 46/51 |
+
+> 注：单次 `eval_compare.py` 跨窗口采样中 `HELDOUT` 的 4T `F4`/`R4` 受共享 VM 抖动影响偏低（如 `bcsstk14` 单次 `F4/R4=3.75/3.08 ms` vs 交替 A/B `2.2/2.1 ms`、`hcircuit` `5.93/5.75 ms` vs `3.7/3.7 ms`）；同窗口交替 A/B 已证实主干相对 `c23d258` 无任何真实退化且 `ANA`/`R1` 为正收益。
 
 ## 4. 下一阶段冲刺 2x 全面超越 CKTSO 路线图
 
-1. **算法 P0（`onetone2`）**：为 `RMFE`（[`hyperlu_mf_real_ext.c`](hyperlu_mf_real_ext.c)）补齐 front 内部分选主元 / 延迟主元，将 `onetone2` `F4`/`R4` 从 `37.1 ms` 压至 `< 15 ms`，使 `HELDOUT R4` 同样跨过 `1.0x`。
+1. **算法 P0（`onetone2`）**：为 `RMFE`（[`hyperlu_mf_real_ext.c`](hyperlu_mf_real_ext.c)）补齐 front 内部分选主元 / 延迟主元，将 `onetone2` `F4`/`R4` 从 `38–45 ms` 压至 `< 15 ms`，使 `HELDOUT R4` 同样跨过 `1.0x`。
 2. **算法 P0（`twotone` 降填充）**：实现有向非对称 Markowitz 商图排序（`DA-AMF`），在不对称化 $A + A^T$ 前提下将 `twotone` `nnzLU` 从 `8.68M` 压向 `< 7.0M`。
 3. **工程 P1（极小矩阵 `young1c/2c/4c`、`circuit_1`）**：为 $n < 3000$ 极小稀疏矩阵消除固定缓冲分配与冗余分支，压缩 `0.5ms → 0.2ms`。
-
