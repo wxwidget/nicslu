@@ -672,11 +672,15 @@ int NicsLU_Analyze(
             int n_cands, c, best_c = -1;
             int use_nnz = (ctx->cfg[22] < 0.0);
             memset(cands, 0, sizeof(cands));
-            if (ord_mode == ORDERING_BEST_PARALLEL && n >= 20000)
+            if (ord_mode == ORDERING_BEST_PARALLEL && n >= 15000 && use_nd)
             {
-                const int *src = use_nd ? cand_large_nd : cand_large_amd;
-                n_cands = use_nd ? 4 : 3;
-                for (c = 0; c < n_cands; ++c) cands[c].method = src[c];
+                n_cands = 4;
+                for (c = 0; c < n_cands; ++c) cands[c].method = cand_large_nd[c];
+            }
+            else if (ord_mode == ORDERING_BEST_PARALLEL && n >= 20000)
+            {
+                n_cands = 3;
+                for (c = 0; c < n_cands; ++c) cands[c].method = cand_large_amd[c];
             }
             else
             {

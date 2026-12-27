@@ -2861,8 +2861,11 @@ int nics_mf_factor_complex_parallel(NicsLUContext *ctx, const _double_t *ax, int
         return nics_mf_factor_complex_serial(ctx, ax);
     }
     ctx->active_threads = (threads < ctx->pool_size) ? threads : ctx->pool_size;
-    if (p->dp_mode && p->max_m < 300U && ctx->active_threads > 2)
-        ctx->active_threads = 2;
+    if (p->dp_mode && p->max_m < 300U)
+    {
+        ctx->active_threads = 1;
+        return nics_mf_factor_complex_serial(ctx, ax);
+    }
     ctx->par_ax = ax;
     p->par_check_stab = ctx->par_check_piv_stab;
     p->par_sub_next = 0;
@@ -2883,21 +2886,31 @@ int nics_mf_factor_complex_parallel(NicsLUContext *ctx, const _double_t *ax, int
             ctx->par_check_piv_stab && (!ctx->btf_active || !ctx->btf_has_f))
         {
             p->dp_mode = 1;
-            p->par_bar_cnt = 0;
-            p->par_bar_gen = 0;
-            p->par_bar_waiters = 0;
-            p->par_err = NICS_OK;
-            ret = nics_parallel_dispatch(ctx, NICS_JOB_MF_CPLX);
-            if (ret == NICS_OK && p->par_err == NICS_OK)
+            if (p->max_m < 300U)
             {
-                ctx->total_factor_flops = p->total_flops;
-                ctx->stat[11] = 0.0;
-                ctx->stat[13] = 0.0;
-                ctx->stat[14] += 1.0;
-                ctx->stat[17] = 3.0;
-                return NICS_OK;
+                ctx->active_threads = 1;
+                ret = cmf_dp_factor_serial(ctx, p, ax);
+                if (ret == NICS_OK) return NICS_OK;
+                p->dp_mode = 0;
             }
-            p->dp_mode = 0;
+            else
+            {
+                p->par_bar_cnt = 0;
+                p->par_bar_gen = 0;
+                p->par_bar_waiters = 0;
+                p->par_err = NICS_OK;
+                ret = nics_parallel_dispatch(ctx, NICS_JOB_MF_CPLX);
+                if (ret == NICS_OK && p->par_err == NICS_OK)
+                {
+                    ctx->total_factor_flops = p->total_flops;
+                    ctx->stat[11] = 0.0;
+                    ctx->stat[13] = 0.0;
+                    ctx->stat[14] += 1.0;
+                    ctx->stat[17] = 3.0;
+                    return NICS_OK;
+                }
+                p->dp_mode = 0;
+            }
         }
         ctx->stat[18] = (double)p->par_sing_row;
         return p->par_err;

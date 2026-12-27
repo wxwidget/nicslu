@@ -989,7 +989,7 @@ static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part)
 }
 
 /* Greedy Graph Growing Partitioning (GGGP) + Edge-FM + Vertex Cover on coarsest graph */
-static void nd_init_bisect(const NDGraph *g, unsigned char *best_part)
+static void nd_init_bisect(const NDGraph *g, unsigned char *best_part, int n_seeds)
 {
     _uint_t n = g->n, i, seed;
     _uint_t *q = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
@@ -1009,9 +1009,11 @@ static void nd_init_bisect(const NDGraph *g, unsigned char *best_part)
     }
     pq.nodes = nod; pq.pos = pos; pq.keys = keys; pq.sz = 0;
 
-    /* Try 6 diverse starting seeds from pseudo-peripheral BFS sweeps */
+    /* Try diverse starting seeds from pseudo-peripheral BFS sweeps (6 at top levels, fewer on small leaves) */
     _uint_t seeds[6] = {0, n / 5, (2 * n) / 5, (3 * n) / 5, (4 * n) / 5, n - 1};
-    for (int r = 0; r < 6; ++r)
+    if (n_seeds < 1) n_seeds = 1;
+    if (n_seeds > 6) n_seeds = 6;
+    for (int r = 0; r < n_seeds; ++r)
     {
         _uint_t s0 = seeds[r] % n, last_v = s0;
         for (int bfs = 0; bfs < 2; ++bfs)
@@ -1178,7 +1180,7 @@ static int nd_multilevel_bisect(const NDGraph *g, unsigned char *part_out)
         return NICS_ERR_OOM;
     }
 
-    nd_init_bisect(&levels[nlev - 1], cpart);
+    nd_init_bisect(&levels[nlev - 1], cpart, (g->n >= 4000U) ? 6 : 2);
 
     for (l = nlev - 1; l >= 1; --l)
     {
