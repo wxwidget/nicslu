@@ -180,6 +180,7 @@ static void free_analysis_data(NicsLUContext *ctx)
     ctx->factorized = 0;
     ctx->use_flat_lu = 0;
     ctx->has_sym_deps = 0;
+    ctx->sym_lu_exact_sym = 0;
 }
 
 int NicsLU_Free(INicsLU inst)
@@ -402,6 +403,7 @@ int NicsLU_Analyze(
          * When nblocks > 1 (e.g. MNA circuits with voltage sources/inductors/subcircuits),
          * singletons are solved with ZERO fill, cross-block entries go into separate F,
          * and each nontrivial SCC block is ordered and factorized independently! */
+        _uint_t btf_nblocks_raw = 1;
         if (ord_mode != ORDERING_NATURAL)
         {
             _uint_t *btf_perm = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
@@ -412,6 +414,7 @@ int NicsLU_Analyze(
                 nblocks > 1)
             {
                 _uint_t bi_chk, max_bs = 0;
+                btf_nblocks_raw = nblocks;
                 for (bi_chk = 0; bi_chk < nblocks; ++bi_chk)
                 {
                     _uint_t bsz = btf_ptr[bi_chk + 1] - btf_ptr[bi_chk];
@@ -653,7 +656,8 @@ int NicsLU_Analyze(
             };
             NicsOrderCand cands[7];
             int use_nd = 0;
-            if (ord_mode == ORDERING_BEST_PARALLEL && n >= 8000)
+            if (ord_mode == ORDERING_BEST_PARALLEL && n >= 15000 &&
+                !(used_mc64 && btf_nblocks_raw > 100U))
             {
                 _uint_t max_d = 0, vi;
                 double avg_d = (double)sym_ap[n] / (double)n;
@@ -985,7 +989,7 @@ int NicsLU_Factorize(INicsLU inst, const _double_t ax[], int threads)
         ctx->par_check_piv_stab = 0;
         if (ret == NICS_OK)
         {
-            ctx->mf_dirty = 1;
+            ctx->mf_dirty = (ctx->mf_is_ext && nics_mf_real_ext_is_flat(ctx)) ? 0 : 1;
             ctx->sn_dirty = 0;
             ctx->stat[15] = saved_stat15;
             ctx->stat[14] += 1.0;
@@ -1153,7 +1157,7 @@ int NicsLU_ReFactorize(INicsLU inst, const _double_t ax[], int threads)
         if (ret == NICS_OK)
         {
             if (ctx->btf_active && ctx->btf_has_f) nics_btf_update_f_values(ctx, csr_ax);
-            ctx->mf_dirty = 1;
+            ctx->mf_dirty = (ctx->mf_is_ext && nics_mf_real_ext_is_flat(ctx)) ? 0 : 1;
             ctx->sn_dirty = 0;
             if (ctx->cfg[0] != 0.0) ctx->stat[1] = nics_now_sec() - t0;
             return NICS_OK;

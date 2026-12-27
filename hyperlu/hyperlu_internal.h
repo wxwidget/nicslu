@@ -481,6 +481,7 @@ typedef struct NicsLUContext
     void            *cdt_csr;
     int              cdt_csr_state; /* 0 = unbuilt, 1 = valid, -1 = ineligible/failed */
     _Alignas(64) int par_barrier_waiters;
+    int              sym_lu_exact_sym;
 } NicsLUContext;
 
 /* Inline helpers */
@@ -645,6 +646,7 @@ void nics_mf_worker_real_ext_entry(NicsLUContext *ctx, int tid);
 void nics_mf_solve_real_ext_worker_entry(NicsLUContext *ctx, int tid);
 int  nics_mf_solve_real_ext(NicsLUContext *ctx, const _double_t *b, _double_t *x, int trans);
 void nics_mf_sync_real_ext_to_flat(NicsLUContext *ctx);
+int  nics_mf_real_ext_is_flat(const NicsLUContext *ctx);
 
 /* Two-phase sparse-prefix + dense trailing Schur complement LU (hyperlu_tail_dense.c) */
 int  nics_td_build(NicsLUContext *ctx);

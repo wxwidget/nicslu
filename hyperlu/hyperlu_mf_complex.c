@@ -597,6 +597,18 @@ typedef struct {
     _uint_t    dp_k1_cur;
     _uint_t    dp_bs_lim_cur;
     int        dp_par_front;
+
+    /* Contiguous packed factor & column index pools */
+    double    *u_pool;
+    double    *l_pool;
+    _uint_t   *col_pool;
+
+    /* Cached DP-CMF solve scratch */
+    double    *dp_xr;
+    double    *dp_xi;
+    double    *dp_tr;
+    double    *dp_ti;
+    _uint_t    dp_t_cap;
 } NicsCMFPlan;
 
 void nics_mf_free_complex(NicsLUContext *ctx)
@@ -609,9 +621,6 @@ void nics_mf_free_complex(NicsLUContext *ctx)
     {
         for (_uint_t s = 0; s < p->nsn; ++s)
         {
-            free(p->sns[s].cols);
-            free(p->sns[s].u_data);
-            free(p->sns[s].l_data);
             free(p->sns[s].spine_cb);
             free(p->sns[s].dp_row_gid);
             free(p->sns[s].dp_col_gid);
@@ -622,6 +631,13 @@ void nics_mf_free_complex(NicsLUContext *ctx)
         }
         free(p->sns);
     }
+    free(p->u_pool);
+    free(p->l_pool);
+    free(p->col_pool);
+    free(p->dp_xr);
+    free(p->dp_xi);
+    free(p->dp_tr);
+    free(p->dp_ti);
     free(p->r2s);
     free(p->children);
     free(p->rel_pos);
@@ -881,6 +897,8 @@ int nics_mf_build_complex(NicsLUContext *ctx)
     size_t *b_mp = NULL;
     double *b_scale = NULL;
     _uint_t *en_head = NULL, *en_next = NULL;
+    _uint_t *col_pool = NULL;
+    size_t col_used = 0, col_cap = 0;
     NicsCMFSN *sns = NULL;
     NicsCMFPlan *p = NULL;
     _uint_t *sym_ap = NULL, *sym_ai = NULL;
@@ -891,7 +909,7 @@ int nics_mf_build_complex(NicsLUContext *ctx)
 
     nics_mf_free_complex(ctx);
 
-    if (!ctx->is_complex || !ctx->use_flat_lu || n < 2000)
+    if (!ctx->is_complex || !ctx->use_flat_lu || n < 1000)
         return NICS_OK;
     if (ctx->cfg[12] != 0.0 || ctx->cfg[18] > 0.0)
         return NICS_OK;
@@ -912,7 +930,7 @@ int nics_mf_build_complex(NicsLUContext *ctx)
         u_ai = sym_ai;
         own_sym = 1;
     }
-    if (sym_off == 0 || (sym_fl / (double)(sym_off + n)) < 35.0)
+    if (sym_off == 0 || sym_fl < 1.5e6 || (sym_fl / (double)(sym_off + n)) < 35.0)
     {
         if (own_sym) { free(sym_ap); free(sym_ai); }
         return NICS_OK;
@@ -948,7 +966,9 @@ int nics_mf_build_complex(NicsLUContext *ctx)
     {
         _uint_t *tail_buf = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
         _uint_t *tmp_u    = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-        if (!tail_buf || !tmp_u) { free(tail_buf); free(tmp_u); goto FAIL; }
+        col_cap = (sym_off > 0 ? sym_off + sym_off / 2U : 1024U) + 1024U;
+        col_pool = (_uint_t *)malloc(col_cap * sizeof(_uint_t));
+        if (!tail_buf || !tmp_u || !col_pool) { free(tail_buf); free(tmp_u); goto FAIL; }
 
         s = 0; s0 = 0;
         while (s0 < n)
@@ -1019,17 +1039,28 @@ int nics_mf_build_complex(NicsLUContext *ctx)
                 NicsCMFSN *sn = &sns[s];
                 memset(sn, 0, sizeof(*sn));
                 sn->s0 = s0; sn->bs = bs; sn->m = m;
-                sn->f_ld  = (bs + m + 7U) & ~7U;
-                sn->u_ld  = sn->f_ld;
-                sn->l_ld  = (bs + 7U) & ~7U;
+                _uint_t fld = (bs + m + 7U) & ~7U;
+                if (fld >= 512U && (fld & 511U) == 0U) fld += 8U;
+                sn->f_ld  = fld;
+                sn->u_ld  = bs + m;
+                sn->l_ld  = bs;
                 sn->cb_ld = (m + 7U) & ~7U;
                 sn->parent = NICS_EMPTY;
                 if (m > p->max_m) p->max_m = m;
                 if (m > 0)
                 {
-                    sn->cols = (_uint_t *)malloc((size_t)m * sizeof(_uint_t));
-                    if (!sn->cols) { free(tail_buf); free(tmp_u); goto FAIL; }
-                    memcpy(sn->cols, tail_buf, (size_t)m * sizeof(_uint_t));
+                    if (col_used + m > col_cap)
+                    {
+                        size_t ncap = col_cap * 2U;
+                        if (ncap < col_used + m) ncap = col_used + m + 1024U;
+                        _uint_t *nc = (_uint_t *)realloc(col_pool, ncap * sizeof(_uint_t));
+                        if (!nc) { free(tail_buf); free(tmp_u); goto FAIL; }
+                        col_pool = nc;
+                        col_cap = ncap;
+                    }
+                    memcpy(col_pool + col_used, tail_buf, (size_t)m * sizeof(_uint_t));
+                    sn->ch_off = (_uint_t)col_used;
+                    col_used += m;
                 }
                 for (_uint_t r = s0; r < s1; ++r) r2s[r] = s;
                 s++;
@@ -1049,30 +1080,34 @@ int nics_mf_build_complex(NicsLUContext *ctx)
     free(sns);
     sns = p->sns;
     p->r2s = r2s;
+    p->col_pool = col_pool;
+    for (s = 0; s < p->nsn; ++s)
+        sns[s].cols = sns[s].m ? (p->col_pool + sns[s].ch_off) : NULL;
 
-    /* Check total factor memory before allocating */
+    /* Check total factor memory and allocate contiguous 64-byte aligned split-complex U/L pools */
     {
-        size_t total_bytes = 0;
+        size_t tot_u = 0, tot_l = 0;
+        void *pu = NULL, *pl = NULL;
         for (s = 0; s < p->nsn; ++s)
         {
             NicsCMFSN *sn = &sns[s];
-            total_bytes += 2 * (size_t)sn->bs * (size_t)sn->u_ld * sizeof(double);
-            total_bytes += 2 * (size_t)(sn->bs + sn->m) * (size_t)sn->l_ld * sizeof(double);
+            tot_u += 2 * (size_t)sn->bs * (size_t)sn->u_ld;
+            tot_l += 2 * (size_t)(sn->bs + sn->m) * (size_t)sn->l_ld;
         }
-        if (total_bytes > (size_t)1500U * 1024U * 1024U) goto FAIL;
-    }
-
-    /* Allocate permanent split-complex U and L panels */
-    for (s = 0; s < p->nsn; ++s)
-    {
-        NicsCMFSN *sn = &sns[s];
-        void *pu = NULL, *pl = NULL;
-        size_t usz = 2 * (size_t)sn->bs * (size_t)sn->u_ld * sizeof(double);
-        size_t lsz = 2 * (size_t)(sn->bs + sn->m) * (size_t)sn->l_ld * sizeof(double);
-        if (posix_memalign(&pu, 64, usz ? usz : 64) != 0) goto FAIL;
-        if (posix_memalign(&pl, 64, lsz ? lsz : 64) != 0) { free(pu); goto FAIL; }
-        sn->u_data = (double *)pu;
-        sn->l_data = (double *)pl;
+        if ((tot_u + tot_l) * sizeof(double) > (size_t)1500U * 1024U * 1024U) goto FAIL;
+        if (posix_memalign(&pu, 64, (tot_u ? tot_u : 8U) * sizeof(double)) != 0) goto FAIL;
+        if (posix_memalign(&pl, 64, (tot_l ? tot_l : 8U) * sizeof(double)) != 0) { free(pu); goto FAIL; }
+        p->u_pool = (double *)pu;
+        p->l_pool = (double *)pl;
+        size_t u_off = 0, l_off = 0;
+        for (s = 0; s < p->nsn; ++s)
+        {
+            NicsCMFSN *sn = &sns[s];
+            sn->u_data = p->u_pool + u_off;
+            sn->l_data = p->l_pool + l_off;
+            u_off += 2 * (size_t)sn->bs * (size_t)sn->u_ld;
+            l_off += 2 * (size_t)(sn->bs + sn->m) * (size_t)sn->l_ld;
+        }
     }
 
     /* Build parent links via first column of cols[0] -> r2s[cols[0]] */
@@ -1420,6 +1455,7 @@ FAIL:
     if (!p || p->b_c != b_c) free(b_c);
     if (!p || p->b_mp != b_mp) free(b_mp);
     if (!p || p->b_scale != b_scale) free(b_scale);
+    if (!p || p->col_pool != col_pool) free(col_pool);
     free(en_head); free(en_next);
     if (p) { ctx->mf_plan = p; nics_mf_free_complex(ctx); }
     return NICS_OK;
@@ -1780,15 +1816,40 @@ static int cmf_check_u_row_stab(
     for (_uint_t k = k0; k < k1; ++k)
     {
         const double *frk = Fr + (size_t)k * ld, *fik = Fi + (size_t)k * ld;
-        double pabs = nics_cabs(frk[k], fik[k]);
-        double rmax = pabs;
-        for (_uint_t c = k + 1; c < F; ++c)
+        double pr = frk[k], pi = fik[k];
+        double pabs2 = pr * pr + pi * pi;
+        double rmax2 = pabs2;
+        int need_hypot = (!isfinite(pabs2) || pabs2 == 0.0 || pabs2 < 1e-280 || pabs2 > 1e280);
+        if (!need_hypot)
         {
-            double av = nics_cabs(frk[c], fik[c]);
-            if (av > rmax) rmax = av;
+            for (_uint_t c = k + 1; c < F; ++c)
+            {
+                double vr = frk[c], vi = fik[c];
+                double av2 = vr * vr + vi * vi;
+                if (!isfinite(av2) || (av2 == 0.0 && (vr != 0.0 || vi != 0.0)))
+                {
+                    need_hypot = 1;
+                    break;
+                }
+                if (av2 > rmax2) rmax2 = av2;
+            }
         }
-        if (pabs < 1e-12 * rmax)
-        { *sing_row = ctx->row_perm[sn->s0 + k]; return NICS_ERR_NUM_SINGULAR; }
+        if (need_hypot)
+        {
+            double pabs = nics_cabs(pr, pi), rmax = pabs;
+            for (_uint_t c = k + 1; c < F; ++c)
+            {
+                double av = nics_cabs(frk[c], fik[c]);
+                if (av > rmax) rmax = av;
+            }
+            if (pabs < 1e-12 * rmax)
+            { *sing_row = ctx->row_perm[sn->s0 + k]; return NICS_ERR_NUM_SINGULAR; }
+        }
+        else if (pabs2 < 1e-24 * rmax2)
+        {
+            *sing_row = ctx->row_perm[sn->s0 + k];
+            return NICS_ERR_NUM_SINGULAR;
+        }
     }
     return NICS_OK;
 }
@@ -2045,17 +2106,40 @@ static void cmf_run_spine_range(
                     {
                         for (_uint_t kk = k0; kk < k1; ++kk)
                         {
-                            double pabs = nics_cabs(Fr[(size_t)kk * ld + kk], Fi[(size_t)kk * ld + kk]);
-                            double thr = pabs * 1e12;
                             const double *frk = Fr + (size_t)kk * ld, *fik = Fi + (size_t)kk * ld;
-                            for (_uint_t cc = c0; cc < c1; ++cc)
+                            double pr = frk[kk], pi = fik[kk];
+                            double pabs2 = pr * pr + pi * pi;
+                            int need_hypot = (!isfinite(pabs2) || pabs2 == 0.0 || pabs2 < 1e-280 || pabs2 > 1e250);
+                            if (!need_hypot)
                             {
-                                if (nics_cabs(frk[cc], fik[cc]) > thr)
+                                double thr2 = pabs2 * 1e24;
+                                for (_uint_t cc = c0; cc < c1; ++cc)
                                 {
-                                    int exp = NICS_OK;
-                                    if (__atomic_compare_exchange_n(&p->par_err, &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                                        p->par_sing_row = ctx->row_perm[sn->s0 + kk];
-                                    break;
+                                    double vr = frk[cc], vi = fik[cc];
+                                    double av2 = vr * vr + vi * vi;
+                                    if (!isfinite(av2)) { need_hypot = 1; break; }
+                                    if (av2 > thr2)
+                                    {
+                                        int exp = NICS_OK;
+                                        if (__atomic_compare_exchange_n(&p->par_err, &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                            p->par_sing_row = ctx->row_perm[sn->s0 + kk];
+                                        break;
+                                    }
+                                }
+                            }
+                            if (need_hypot)
+                            {
+                                double pabs = nics_cabs(pr, pi);
+                                double thr = pabs * 1e12;
+                                for (_uint_t cc = c0; cc < c1; ++cc)
+                                {
+                                    if (nics_cabs(frk[cc], fik[cc]) > thr)
+                                    {
+                                        int exp = NICS_OK;
+                                        if (__atomic_compare_exchange_n(&p->par_err, &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                            p->par_sing_row = ctx->row_perm[sn->s0 + kk];
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -2755,7 +2839,7 @@ int nics_mf_factor_complex_serial(NicsLUContext *ctx, const _double_t *ax)
     return NICS_OK;
 
 TRY_DP:
-    if (ret == NICS_ERR_NUM_SINGULAR && check_stab && !ctx->btf_active)
+    if (ret == NICS_ERR_NUM_SINGULAR && check_stab && (!ctx->btf_active || !ctx->btf_has_f))
     {
         p->dp_mode = 1;
         ret = cmf_dp_factor_serial(ctx, p, ax);
@@ -2796,7 +2880,7 @@ int nics_mf_factor_complex_parallel(NicsLUContext *ctx, const _double_t *ax, int
     if (p->par_err != NICS_OK)
     {
         if (!p->dp_mode && p->par_err == NICS_ERR_NUM_SINGULAR &&
-            ctx->par_check_piv_stab && !ctx->btf_active)
+            ctx->par_check_piv_stab && (!ctx->btf_active || !ctx->btf_has_f))
         {
             p->dp_mode = 1;
             p->par_bar_cnt = 0;
@@ -2874,7 +2958,42 @@ static void cmf_solve_front_fwd(
     int use512 = cmf_use_avx512f();
 #endif
 
-    if (piv_loc && bs >= 2U)
+    if (bs == 1U)
+    {
+        if (m > 0)
+        {
+            const _uint_t * __restrict cols = sn->cols;
+            const double * __restrict lrr = Lr + 1U;
+            const double * __restrict lri = Li + 1U;
+            double xr = yr[s0], xi = yi[s0];
+            if (!sp_ar)
+            {
+                for (i = 0; i < m; ++i)
+                {
+                    _uint_t row = cols[i];
+                    double lr = lrr[i], li = lri[i];
+                    yr[row] -= (lr * xr - li * xi);
+                    yi[row] -= (lr * xi + li * xr);
+                }
+            }
+            else
+            {
+                for (i = 0; i < m; ++i)
+                {
+                    _uint_t row = cols[i];
+                    double lr = lrr[i], li = lri[i];
+                    double sr = lr * xr - li * xi;
+                    double si = lr * xi + li * xr;
+                    _int_t idx = sp_map[row];
+                    if (idx >= 0) { sp_ar[idx] += sr; sp_ai[idx] += si; }
+                    else { yr[row] -= sr; yi[row] -= si; }
+                }
+            }
+        }
+        return;
+    }
+
+    if (piv_loc)
     {
         for (r = 0; r < bs; ++r)
         {
@@ -2891,7 +3010,25 @@ static void cmf_solve_front_fwd(
     {
         const double *lrr = Lr + (size_t)r * sn->l_ld, *lri = Li + (size_t)r * sn->l_ld;
         double sr = 0.0, si = 0.0;
-        for (c = 0; c < r; ++c)
+        c = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+        if (r >= 4U)
+        {
+            __m256d ar = _mm256_setzero_pd(), ai = _mm256_setzero_pd();
+            for (; c + 3 < r; c += 4)
+            {
+                __m256d lrv = _mm256_loadu_pd(lrr + c), liv = _mm256_loadu_pd(lri + c);
+                __m256d xrv = _mm256_loadu_pd(yr + s0 + c), xiv = _mm256_loadu_pd(yi + s0 + c);
+                ar = _mm256_fmadd_pd (lrv, xrv, ar); ar = _mm256_fnmadd_pd(liv, xiv, ar);
+                ai = _mm256_fmadd_pd (lrv, xiv, ai); ai = _mm256_fmadd_pd (liv, xrv, ai);
+            }
+            double tr[4], ti[4];
+            _mm256_storeu_pd(tr, ar); _mm256_storeu_pd(ti, ai);
+            sr = (tr[0] + tr[1]) + (tr[2] + tr[3]);
+            si = (ti[0] + ti[1]) + (ti[2] + ti[3]);
+        }
+#endif
+        for (; c < r; ++c)
         {
             double lr = lrr[c], li = lri[c], xr = yr[s0 + c], xi = yi[s0 + c];
             sr += lr * xr - li * xi;
@@ -2904,44 +3041,130 @@ static void cmf_solve_front_fwd(
     if (m > 0)
     {
         const _uint_t * __restrict cols = sn->cols;
-        for (i = 0; i < m; ++i)
-        {
-            const double *lrr = Lr + (size_t)(bs + i) * sn->l_ld;
-            const double *lri = Li + (size_t)(bs + i) * sn->l_ld;
-            double sr = 0.0, si = 0.0;
-            c = 0;
+        const _uint_t l_ld = sn->l_ld;
+        const double * __restrict xrp = yr + s0;
+        const double * __restrict xip = yi + s0;
+        i = 0;
 #ifdef NICS_CMF_CAN_AVX512
-            if (use512 && bs >= 8U)
+        if (use512 && bs >= 64U)
+        {
+            for (; i < m; ++i)
             {
-                cmf_zdot_avx512(lrr, lri, yr + s0, yi + s0, bs, &sr, &si);
-                c = bs;
-            }
-            else
-#endif
-            {
-#if defined(__AVX2__) && defined(__FMA__)
-                if (bs >= 4U)
+                const double *lrr = Lr + (size_t)(bs + i) * l_ld;
+                const double *lri = Li + (size_t)(bs + i) * l_ld;
+                double sr = 0.0, si = 0.0;
+                cmf_zdot_avx512(lrr, lri, xrp, xip, bs, &sr, &si);
+                _uint_t row = cols[i];
+                if (sp_ar && sp_map[row] >= 0)
                 {
-                    __m256d ar = _mm256_setzero_pd(), ai = _mm256_setzero_pd();
-                    for (; c + 3 < bs; c += 4)
+                    _int_t idx = sp_map[row];
+                    sp_ar[idx] += sr; sp_ai[idx] += si;
+                }
+                else { yr[row] -= sr; yi[row] -= si; }
+            }
+            return;
+        }
+#endif
+        if (bs >= 4U && m >= 4U)
+        {
+            for (; i + 3U < m; i += 4U)
+            {
+                const double *lr0 = Lr + (size_t)(bs + i) * l_ld, *li0 = Li + (size_t)(bs + i) * l_ld;
+                const double *lr1 = lr0 + l_ld, *li1 = li0 + l_ld;
+                const double *lr2 = lr1 + l_ld, *li2 = li1 + l_ld;
+                const double *lr3 = lr2 + l_ld, *li3 = li2 + l_ld;
+                double s0r = 0.0, s0i = 0.0, s1r = 0.0, s1i = 0.0;
+                double s2r = 0.0, s2i = 0.0, s3r = 0.0, s3i = 0.0;
+                c = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+                {
+                    __m256d a0r = _mm256_setzero_pd(), a0i = _mm256_setzero_pd();
+                    __m256d a1r = _mm256_setzero_pd(), a1i = _mm256_setzero_pd();
+                    __m256d a2r = _mm256_setzero_pd(), a2i = _mm256_setzero_pd();
+                    __m256d a3r = _mm256_setzero_pd(), a3i = _mm256_setzero_pd();
+                    for (; c + 3U < bs; c += 4U)
                     {
-                        __m256d lrv = _mm256_loadu_pd(lrr + c), liv = _mm256_loadu_pd(lri + c);
-                        __m256d xrv = _mm256_loadu_pd(yr + s0 + c), xiv = _mm256_loadu_pd(yi + s0 + c);
-                        ar = _mm256_fmadd_pd (lrv, xrv, ar); ar = _mm256_fnmadd_pd(liv, xiv, ar);
-                        ai = _mm256_fmadd_pd (lrv, xiv, ai); ai = _mm256_fmadd_pd (liv, xrv, ai);
+                        __m256d xrv = _mm256_loadu_pd(xrp + c), xiv = _mm256_loadu_pd(xip + c);
+                        __m256d lrv, liv;
+                        lrv = _mm256_loadu_pd(lr0 + c); liv = _mm256_loadu_pd(li0 + c);
+                        a0r = _mm256_fmadd_pd(lrv, xrv, a0r); a0r = _mm256_fnmadd_pd(liv, xiv, a0r);
+                        a0i = _mm256_fmadd_pd(lrv, xiv, a0i); a0i = _mm256_fmadd_pd (liv, xrv, a0i);
+                        lrv = _mm256_loadu_pd(lr1 + c); liv = _mm256_loadu_pd(li1 + c);
+                        a1r = _mm256_fmadd_pd(lrv, xrv, a1r); a1r = _mm256_fnmadd_pd(liv, xiv, a1r);
+                        a1i = _mm256_fmadd_pd(lrv, xiv, a1i); a1i = _mm256_fmadd_pd (liv, xrv, a1i);
+                        lrv = _mm256_loadu_pd(lr2 + c); liv = _mm256_loadu_pd(li2 + c);
+                        a2r = _mm256_fmadd_pd(lrv, xrv, a2r); a2r = _mm256_fnmadd_pd(liv, xiv, a2r);
+                        a2i = _mm256_fmadd_pd(lrv, xiv, a2i); a2i = _mm256_fmadd_pd (liv, xrv, a2i);
+                        lrv = _mm256_loadu_pd(lr3 + c); liv = _mm256_loadu_pd(li3 + c);
+                        a3r = _mm256_fmadd_pd(lrv, xrv, a3r); a3r = _mm256_fnmadd_pd(liv, xiv, a3r);
+                        a3i = _mm256_fmadd_pd(lrv, xiv, a3i); a3i = _mm256_fmadd_pd (liv, xrv, a3i);
                     }
-                    double tr[4], ti[4];
-                    _mm256_storeu_pd(tr, ar); _mm256_storeu_pd(ti, ai);
-                    sr = (tr[0] + tr[1]) + (tr[2] + tr[3]);
-                    si = (ti[0] + ti[1]) + (ti[2] + ti[3]);
+                    double t[4];
+                    _mm256_storeu_pd(t, a0r); s0r = (t[0] + t[1]) + (t[2] + t[3]);
+                    _mm256_storeu_pd(t, a0i); s0i = (t[0] + t[1]) + (t[2] + t[3]);
+                    _mm256_storeu_pd(t, a1r); s1r = (t[0] + t[1]) + (t[2] + t[3]);
+                    _mm256_storeu_pd(t, a1i); s1i = (t[0] + t[1]) + (t[2] + t[3]);
+                    _mm256_storeu_pd(t, a2r); s2r = (t[0] + t[1]) + (t[2] + t[3]);
+                    _mm256_storeu_pd(t, a2i); s2i = (t[0] + t[1]) + (t[2] + t[3]);
+                    _mm256_storeu_pd(t, a3r); s3r = (t[0] + t[1]) + (t[2] + t[3]);
+                    _mm256_storeu_pd(t, a3i); s3i = (t[0] + t[1]) + (t[2] + t[3]);
                 }
 #endif
                 for (; c < bs; ++c)
                 {
-                    double lr = lrr[c], li = lri[c], xr = yr[s0 + c], xi = yi[s0 + c];
-                    sr += lr * xr - li * xi;
-                    si += lr * xi + li * xr;
+                    double xr = xrp[c], xi = xip[c];
+                    s0r += lr0[c] * xr - li0[c] * xi; s0i += lr0[c] * xi + li0[c] * xr;
+                    s1r += lr1[c] * xr - li1[c] * xi; s1i += lr1[c] * xi + li1[c] * xr;
+                    s2r += lr2[c] * xr - li2[c] * xi; s2i += lr2[c] * xi + li2[c] * xr;
+                    s3r += lr3[c] * xr - li3[c] * xi; s3i += lr3[c] * xi + li3[c] * xr;
                 }
+                if (!sp_ar)
+                {
+                    _uint_t r0 = cols[i], r1 = cols[i + 1U], r2 = cols[i + 2U], r3 = cols[i + 3U];
+                    yr[r0] -= s0r; yi[r0] -= s0i;
+                    yr[r1] -= s1r; yi[r1] -= s1i;
+                    yr[r2] -= s2r; yi[r2] -= s2i;
+                    yr[r3] -= s3r; yi[r3] -= s3i;
+                }
+                else
+                {
+                    _uint_t r0 = cols[i], r1 = cols[i + 1U], r2 = cols[i + 2U], r3 = cols[i + 3U];
+                    _int_t m0 = sp_map[r0], m1 = sp_map[r1], m2 = sp_map[r2], m3 = sp_map[r3];
+                    if (m0 >= 0) { sp_ar[m0] += s0r; sp_ai[m0] += s0i; } else { yr[r0] -= s0r; yi[r0] -= s0i; }
+                    if (m1 >= 0) { sp_ar[m1] += s1r; sp_ai[m1] += s1i; } else { yr[r1] -= s1r; yi[r1] -= s1i; }
+                    if (m2 >= 0) { sp_ar[m2] += s2r; sp_ai[m2] += s2i; } else { yr[r2] -= s2r; yi[r2] -= s2i; }
+                    if (m3 >= 0) { sp_ar[m3] += s3r; sp_ai[m3] += s3i; } else { yr[r3] -= s3r; yi[r3] -= s3i; }
+                }
+            }
+        }
+        for (; i < m; ++i)
+        {
+            const double *lrr = Lr + (size_t)(bs + i) * l_ld;
+            const double *lri = Li + (size_t)(bs + i) * l_ld;
+            double sr = 0.0, si = 0.0;
+            c = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+            if (bs >= 4U)
+            {
+                __m256d ar = _mm256_setzero_pd(), ai = _mm256_setzero_pd();
+                for (; c + 3 < bs; c += 4)
+                {
+                    __m256d lrv = _mm256_loadu_pd(lrr + c), liv = _mm256_loadu_pd(lri + c);
+                    __m256d xrv = _mm256_loadu_pd(xrp + c), xiv = _mm256_loadu_pd(xip + c);
+                    ar = _mm256_fmadd_pd (lrv, xrv, ar); ar = _mm256_fnmadd_pd(liv, xiv, ar);
+                    ai = _mm256_fmadd_pd (lrv, xiv, ai); ai = _mm256_fmadd_pd (liv, xrv, ai);
+                }
+                double tr[4], ti[4];
+                _mm256_storeu_pd(tr, ar); _mm256_storeu_pd(ti, ai);
+                sr = (tr[0] + tr[1]) + (tr[2] + tr[3]);
+                si = (ti[0] + ti[1]) + (ti[2] + ti[3]);
+            }
+#endif
+            for (; c < bs; ++c)
+            {
+                double lr = lrr[c], li = lri[c], xr = xrp[c], xi = xip[c];
+                sr += lr * xr - li * xi;
+                si += lr * xi + li * xr;
             }
             _uint_t row = cols[i];
             if (sp_ar && sp_map[row] >= 0)
@@ -2967,10 +3190,33 @@ static void cmf_solve_front_bwd(
     _uint_t bs = sn->bs, m = sn->m, s0 = sn->s0, i, c;
     size_t u_plane = (size_t)bs * (size_t)sn->u_ld;
     const double *Ur = sn->u_data, *Ui = sn->u_data + u_plane;
-    _int_t r;
+    _uint_t ru;
 #ifdef NICS_CMF_CAN_AVX512
     int use512 = cmf_use_avx512f();
 #endif
+
+    if (bs == 1U)
+    {
+        double sr = 0.0, si = 0.0;
+        if (m > 0)
+        {
+            const _uint_t * __restrict cols = sn->cols;
+            const double * __restrict u12r = Ur + 1U;
+            const double * __restrict u12i = Ui + 1U;
+            for (i = 0; i < m; ++i)
+            {
+                _uint_t col = cols[i];
+                double ur = u12r[i], ui = u12i[i], xr = yr[col], xi = yi[col];
+                sr += ur * xr - ui * xi;
+                si += ur * xi + ui * xr;
+            }
+        }
+        double vr = yr[s0] - sr, vi = yi[s0] - si;
+        double dr = diag_inv[2 * s0], di = diag_inv[2 * s0 + 1];
+        yr[s0] = vr * dr - vi * di;
+        yi[s0] = vr * di + vi * dr;
+        return;
+    }
 
     if (m > 0)
     {
@@ -2978,9 +3224,105 @@ static void cmf_solve_front_bwd(
         for (i = 0; i < m; ++i) { tmpr[i] = yr[cols[i]]; tmpi[i] = yi[cols[i]]; }
     }
 
-    for (r = (_int_t)bs - 1; r >= 0; --r)
+    if (m >= 4U && bs >= 4U
+#ifdef NICS_CMF_CAN_AVX512
+        && !(use512 && m >= 64U)
+#endif
+       )
     {
-        _uint_t ru = (_uint_t)r;
+        const _uint_t u_ld = sn->u_ld;
+        ru = bs;
+        while (ru >= 4U)
+        {
+            _uint_t ru0 = ru - 1U, ru1 = ru - 2U, ru2 = ru - 3U, ru3 = ru - 4U;
+            const double *ur0 = Ur + (size_t)ru0 * u_ld, *ui0 = Ui + (size_t)ru0 * u_ld;
+            const double *ur1 = Ur + (size_t)ru1 * u_ld, *ui1 = Ui + (size_t)ru1 * u_ld;
+            const double *ur2 = Ur + (size_t)ru2 * u_ld, *ui2 = Ui + (size_t)ru2 * u_ld;
+            const double *ur3 = Ur + (size_t)ru3 * u_ld, *ui3 = Ui + (size_t)ru3 * u_ld;
+            const double *u0r = ur0 + bs, *u0i = ui0 + bs;
+            const double *u1r = ur1 + bs, *u1i = ui1 + bs;
+            const double *u2r = ur2 + bs, *u2i = ui2 + bs;
+            const double *u3r = ur3 + bs, *u3i = ui3 + bs;
+            double s0r = 0.0, s0i = 0.0, s1r = 0.0, s1i = 0.0;
+            double s2r = 0.0, s2i = 0.0, s3r = 0.0, s3i = 0.0;
+            i = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+            {
+                __m256d a0r = _mm256_setzero_pd(), a0i = _mm256_setzero_pd();
+                __m256d a1r = _mm256_setzero_pd(), a1i = _mm256_setzero_pd();
+                __m256d a2r = _mm256_setzero_pd(), a2i = _mm256_setzero_pd();
+                __m256d a3r = _mm256_setzero_pd(), a3i = _mm256_setzero_pd();
+                for (; i + 3U < m; i += 4U)
+                {
+                    __m256d xrv = _mm256_loadu_pd(tmpr + i), xiv = _mm256_loadu_pd(tmpi + i);
+                    __m256d urv, uiv;
+                    urv = _mm256_loadu_pd(u0r + i); uiv = _mm256_loadu_pd(u0i + i);
+                    a0r = _mm256_fmadd_pd(urv, xrv, a0r); a0r = _mm256_fnmadd_pd(uiv, xiv, a0r);
+                    a0i = _mm256_fmadd_pd(urv, xiv, a0i); a0i = _mm256_fmadd_pd (uiv, xrv, a0i);
+                    urv = _mm256_loadu_pd(u1r + i); uiv = _mm256_loadu_pd(u1i + i);
+                    a1r = _mm256_fmadd_pd(urv, xrv, a1r); a1r = _mm256_fnmadd_pd(uiv, xiv, a1r);
+                    a1i = _mm256_fmadd_pd(urv, xiv, a1i); a1i = _mm256_fmadd_pd (uiv, xrv, a1i);
+                    urv = _mm256_loadu_pd(u2r + i); uiv = _mm256_loadu_pd(u2i + i);
+                    a2r = _mm256_fmadd_pd(urv, xrv, a2r); a2r = _mm256_fnmadd_pd(uiv, xiv, a2r);
+                    a2i = _mm256_fmadd_pd(urv, xiv, a2i); a2i = _mm256_fmadd_pd (uiv, xrv, a2i);
+                    urv = _mm256_loadu_pd(u3r + i); uiv = _mm256_loadu_pd(u3i + i);
+                    a3r = _mm256_fmadd_pd(urv, xrv, a3r); a3r = _mm256_fnmadd_pd(uiv, xiv, a3r);
+                    a3i = _mm256_fmadd_pd(urv, xiv, a3i); a3i = _mm256_fmadd_pd (uiv, xrv, a3i);
+                }
+                double t[4];
+                _mm256_storeu_pd(t, a0r); s0r = (t[0] + t[1]) + (t[2] + t[3]);
+                _mm256_storeu_pd(t, a0i); s0i = (t[0] + t[1]) + (t[2] + t[3]);
+                _mm256_storeu_pd(t, a1r); s1r = (t[0] + t[1]) + (t[2] + t[3]);
+                _mm256_storeu_pd(t, a1i); s1i = (t[0] + t[1]) + (t[2] + t[3]);
+                _mm256_storeu_pd(t, a2r); s2r = (t[0] + t[1]) + (t[2] + t[3]);
+                _mm256_storeu_pd(t, a2i); s2i = (t[0] + t[1]) + (t[2] + t[3]);
+                _mm256_storeu_pd(t, a3r); s3r = (t[0] + t[1]) + (t[2] + t[3]);
+                _mm256_storeu_pd(t, a3i); s3i = (t[0] + t[1]) + (t[2] + t[3]);
+            }
+#endif
+            for (; i < m; ++i)
+            {
+                double xr = tmpr[i], xi = tmpi[i];
+                s0r += u0r[i] * xr - u0i[i] * xi; s0i += u0r[i] * xi + u0i[i] * xr;
+                s1r += u1r[i] * xr - u1i[i] * xi; s1i += u1r[i] * xi + u1i[i] * xr;
+                s2r += u2r[i] * xr - u2i[i] * xi; s2i += u2r[i] * xi + u2i[i] * xr;
+                s3r += u3r[i] * xr - u3i[i] * xi; s3i += u3r[i] * xi + u3i[i] * xr;
+            }
+            {
+                for (c = ru0 + 1U; c < bs; ++c) { double ur = ur0[c], ui = ui0[c], xr = yr[s0 + c], xi = yi[s0 + c]; s0r += ur * xr - ui * xi; s0i += ur * xi + ui * xr; }
+                double vr = yr[s0 + ru0] - s0r, vi = yi[s0 + ru0] - s0i;
+                double dr = diag_inv[2 * (s0 + ru0)], di = diag_inv[2 * (s0 + ru0) + 1];
+                yr[s0 + ru0] = vr * dr - vi * di; yi[s0 + ru0] = vr * di + vi * dr;
+            }
+            {
+                for (c = ru1 + 1U; c < bs; ++c) { double ur = ur1[c], ui = ui1[c], xr = yr[s0 + c], xi = yi[s0 + c]; s1r += ur * xr - ui * xi; s1i += ur * xi + ui * xr; }
+                double vr = yr[s0 + ru1] - s1r, vi = yi[s0 + ru1] - s1i;
+                double dr = diag_inv[2 * (s0 + ru1)], di = diag_inv[2 * (s0 + ru1) + 1];
+                yr[s0 + ru1] = vr * dr - vi * di; yi[s0 + ru1] = vr * di + vi * dr;
+            }
+            {
+                for (c = ru2 + 1U; c < bs; ++c) { double ur = ur2[c], ui = ui2[c], xr = yr[s0 + c], xi = yi[s0 + c]; s2r += ur * xr - ui * xi; s2i += ur * xi + ui * xr; }
+                double vr = yr[s0 + ru2] - s2r, vi = yi[s0 + ru2] - s2i;
+                double dr = diag_inv[2 * (s0 + ru2)], di = diag_inv[2 * (s0 + ru2) + 1];
+                yr[s0 + ru2] = vr * dr - vi * di; yi[s0 + ru2] = vr * di + vi * dr;
+            }
+            {
+                for (c = ru3 + 1U; c < bs; ++c) { double ur = ur3[c], ui = ui3[c], xr = yr[s0 + c], xi = yi[s0 + c]; s3r += ur * xr - ui * xi; s3i += ur * xi + ui * xr; }
+                double vr = yr[s0 + ru3] - s3r, vi = yi[s0 + ru3] - s3i;
+                double dr = diag_inv[2 * (s0 + ru3)], di = diag_inv[2 * (s0 + ru3) + 1];
+                yr[s0 + ru3] = vr * dr - vi * di; yi[s0 + ru3] = vr * di + vi * dr;
+            }
+            ru -= 4U;
+        }
+    }
+    else
+    {
+        ru = bs;
+    }
+
+    for (; ru > 0; )
+    {
+        --ru;
         const double *urr = Ur + (size_t)ru * sn->u_ld, *uri = Ui + (size_t)ru * sn->u_ld;
         double sr = 0.0, si = 0.0;
         if (m > 0)
@@ -2988,7 +3330,7 @@ static void cmf_solve_front_bwd(
             const double *u12r = urr + bs, *u12i = uri + bs;
             i = 0;
 #ifdef NICS_CMF_CAN_AVX512
-            if (use512 && m >= 8U)
+            if (use512 && m >= 64U)
             {
                 cmf_zdot_avx512(u12r, u12i, tmpr, tmpi, m, &sr, &si);
                 i = m;
@@ -3109,13 +3451,20 @@ static int cmf_dp_solve(NicsLUContext *ctx, NicsCMFPlan *p, const _double_t *b, 
 {
     _uint_t n = ctx->n, k, s;
     double *yr = p->solve_yr, *yi = p->solve_yi;
-    double *xr = (double *)malloc((size_t)n * sizeof(double));
-    double *xi = (double *)malloc((size_t)n * sizeof(double));
+    double *xr, *xi;
     double loc_r[512], loc_i[512];
-    double *tr_buf = NULL, *ti_buf = NULL;
-    _uint_t t_cap = 0;
+#ifdef NICS_CMF_CAN_AVX512
+    int use512 = cmf_use_avx512f();
+#endif
 
-    if (!xr || !xi) { free(xr); free(xi); return NICS_ERR_OOM; }
+    if (!p->dp_xr || !p->dp_xi)
+    {
+        if (!p->dp_xr) p->dp_xr = (double *)malloc((size_t)n * sizeof(double));
+        if (!p->dp_xi) p->dp_xi = (double *)malloc((size_t)n * sizeof(double));
+        if (!p->dp_xr || !p->dp_xi) return NICS_ERR_OOM;
+    }
+    xr = p->dp_xr;
+    xi = p->dp_xi;
 
     for (k = 0; k < n; ++k)
     {
@@ -3134,16 +3483,49 @@ static int cmf_dp_solve(NicsLUContext *ctx, NicsCMFPlan *p, const _double_t *b, 
         const double *Lr = sn->dp_l_data;
         const double *Li = sn->dp_l_data + (size_t)F * l_ld;
         const _uint_t *rg = sn->dp_row_gid;
+
+        if (bs == 1U)
+        {
+            double xr0 = yr[rg[0]], xi0 = yi[rg[0]];
+            for (_uint_t r = 1; r < F; ++r)
+            {
+                double lr = Lr[(size_t)r * l_ld];
+                double li = Li[(size_t)r * l_ld];
+                _uint_t row = rg[r];
+                yr[row] -= lr * xr0 - li * xi0;
+                yi[row] -= lr * xi0 + li * xr0;
+            }
+            continue;
+        }
+
         double *lr_v = (bs <= 512U) ? loc_r : (double *)malloc((size_t)bs * sizeof(double));
         double *li_v = (bs <= 512U) ? loc_i : (double *)malloc((size_t)bs * sizeof(double));
-        if (!lr_v || !li_v) { if (lr_v != loc_r) free(lr_v); if (li_v != loc_i) free(li_v); free(xr); free(xi); free(tr_buf); free(ti_buf); return NICS_ERR_OOM; }
+        if (!lr_v || !li_v) { if (lr_v != loc_r) free(lr_v); if (li_v != loc_i) free(li_v); return NICS_ERR_OOM; }
 
         for (_uint_t i = 0; i < bs; ++i) { lr_v[i] = yr[rg[i]]; li_v[i] = yi[rg[i]]; }
         for (_uint_t r = 1; r < bs; ++r)
         {
             const double *lrr = Lr + (size_t)r * l_ld, *lri = Li + (size_t)r * l_ld;
             double sr = 0.0, si = 0.0;
-            for (_uint_t c = 0; c < r; ++c)
+            _uint_t c = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+            if (r >= 4U)
+            {
+                __m256d ar = _mm256_setzero_pd(), ai = _mm256_setzero_pd();
+                for (; c + 3U < r; c += 4U)
+                {
+                    __m256d lrv = _mm256_loadu_pd(lrr + c), liv = _mm256_loadu_pd(lri + c);
+                    __m256d xrv = _mm256_loadu_pd(lr_v + c), xiv = _mm256_loadu_pd(li_v + c);
+                    ar = _mm256_fmadd_pd(lrv, xrv, ar);  ar = _mm256_fnmadd_pd(liv, xiv, ar);
+                    ai = _mm256_fmadd_pd(lrv, xiv, ai);  ai = _mm256_fmadd_pd(liv, xrv, ai);
+                }
+                double tr[4], ti[4];
+                _mm256_storeu_pd(tr, ar); _mm256_storeu_pd(ti, ai);
+                sr = (tr[0] + tr[1]) + (tr[2] + tr[3]);
+                si = (ti[0] + ti[1]) + (ti[2] + ti[3]);
+            }
+#endif
+            for (; c < r; ++c)
             {
                 sr += lrr[c] * lr_v[c] - lri[c] * li_v[c];
                 si += lrr[c] * li_v[c] + lri[c] * lr_v[c];
@@ -3152,24 +3534,108 @@ static int cmf_dp_solve(NicsLUContext *ctx, NicsCMFPlan *p, const _double_t *b, 
         }
         for (_uint_t i = 0; i < bs; ++i) { yr[rg[i]] = lr_v[i]; yi[rg[i]] = li_v[i]; }
 
-        for (_uint_t r = bs; r < F; ++r)
-        {
-            const double *lrr = Lr + (size_t)r * l_ld, *lri = Li + (size_t)r * l_ld;
-            double sr = 0.0, si = 0.0;
+        _uint_t r = bs;
 #ifdef NICS_CMF_CAN_AVX512
-            if (cmf_use_avx512f() && bs >= 8U)
-                cmf_zdot_avx512(lrr, lri, lr_v, li_v, bs, &sr, &si);
-            else
-#endif
+        if (use512 && bs >= 64U)
+        {
+            for (; r < F; ++r)
             {
-                for (_uint_t c = 0; c < bs; ++c)
+                const double *lrr = Lr + (size_t)r * l_ld, *lri = Li + (size_t)r * l_ld;
+                double sr = 0.0, si = 0.0;
+                cmf_zdot_avx512(lrr, lri, lr_v, li_v, bs, &sr, &si);
+                yr[rg[r]] -= sr;
+                yi[rg[r]] -= si;
+            }
+        }
+        else
+#endif
+        {
+#if defined(__AVX2__) && defined(__FMA__)
+            if (bs >= 4U)
+            {
+                for (; r + 3U < F; r += 4U)
+                {
+                    const double *lr0 = Lr + (size_t)r * l_ld, *li0 = Li + (size_t)r * l_ld;
+                    const double *lr1 = lr0 + l_ld, *li1 = li0 + l_ld;
+                    const double *lr2 = lr1 + l_ld, *li2 = li1 + l_ld;
+                    const double *lr3 = lr2 + l_ld, *li3 = li2 + l_ld;
+                    __m256d a0r = _mm256_setzero_pd(), a0i = _mm256_setzero_pd();
+                    __m256d a1r = _mm256_setzero_pd(), a1i = _mm256_setzero_pd();
+                    __m256d a2r = _mm256_setzero_pd(), a2i = _mm256_setzero_pd();
+                    __m256d a3r = _mm256_setzero_pd(), a3i = _mm256_setzero_pd();
+                    _uint_t c = 0;
+                    for (; c + 3U < bs; c += 4U)
+                    {
+                        __m256d xrv = _mm256_loadu_pd(lr_v + c), xiv = _mm256_loadu_pd(li_v + c);
+                        __m256d lrv, liv;
+                        lrv = _mm256_loadu_pd(lr0 + c); liv = _mm256_loadu_pd(li0 + c);
+                        a0r = _mm256_fmadd_pd(lrv, xrv, a0r); a0r = _mm256_fnmadd_pd(liv, xiv, a0r);
+                        a0i = _mm256_fmadd_pd(lrv, xiv, a0i); a0i = _mm256_fmadd_pd(liv, xrv, a0i);
+                        lrv = _mm256_loadu_pd(lr1 + c); liv = _mm256_loadu_pd(li1 + c);
+                        a1r = _mm256_fmadd_pd(lrv, xrv, a1r); a1r = _mm256_fnmadd_pd(liv, xiv, a1r);
+                        a1i = _mm256_fmadd_pd(lrv, xiv, a1i); a1i = _mm256_fmadd_pd(liv, xrv, a1i);
+                        lrv = _mm256_loadu_pd(lr2 + c); liv = _mm256_loadu_pd(li2 + c);
+                        a2r = _mm256_fmadd_pd(lrv, xrv, a2r); a2r = _mm256_fnmadd_pd(liv, xiv, a2r);
+                        a2i = _mm256_fmadd_pd(lrv, xiv, a2i); a2i = _mm256_fmadd_pd(liv, xrv, a2i);
+                        lrv = _mm256_loadu_pd(lr3 + c); liv = _mm256_loadu_pd(li3 + c);
+                        a3r = _mm256_fmadd_pd(lrv, xrv, a3r); a3r = _mm256_fnmadd_pd(liv, xiv, a3r);
+                        a3i = _mm256_fmadd_pd(lrv, xiv, a3i); a3i = _mm256_fmadd_pd(liv, xrv, a3i);
+                    }
+                    double t[4];
+                    double s0r, s0i, s1r, s1i, s2r, s2i, s3r, s3i;
+                    _mm256_storeu_pd(t, a0r); s0r = (t[0] + t[1]) + (t[2] + t[3]);
+                    _mm256_storeu_pd(t, a0i); s0i = (t[0] + t[1]) + (t[2] + t[3]);
+                    _mm256_storeu_pd(t, a1r); s1r = (t[0] + t[1]) + (t[2] + t[3]);
+                    _mm256_storeu_pd(t, a1i); s1i = (t[0] + t[1]) + (t[2] + t[3]);
+                    _mm256_storeu_pd(t, a2r); s2r = (t[0] + t[1]) + (t[2] + t[3]);
+                    _mm256_storeu_pd(t, a2i); s2i = (t[0] + t[1]) + (t[2] + t[3]);
+                    _mm256_storeu_pd(t, a3r); s3r = (t[0] + t[1]) + (t[2] + t[3]);
+                    _mm256_storeu_pd(t, a3i); s3i = (t[0] + t[1]) + (t[2] + t[3]);
+                    for (; c < bs; ++c)
+                    {
+                        double xv = lr_v[c], yv = li_v[c];
+                        s0r += lr0[c] * xv - li0[c] * yv; s0i += lr0[c] * yv + li0[c] * xv;
+                        s1r += lr1[c] * xv - li1[c] * yv; s1i += lr1[c] * yv + li1[c] * xv;
+                        s2r += lr2[c] * xv - li2[c] * yv; s2i += lr2[c] * yv + li2[c] * xv;
+                        s3r += lr3[c] * xv - li3[c] * yv; s3i += lr3[c] * yv + li3[c] * xv;
+                    }
+                    _uint_t w0 = rg[r], w1 = rg[r + 1], w2 = rg[r + 2], w3 = rg[r + 3];
+                    yr[w0] -= s0r; yi[w0] -= s0i;
+                    yr[w1] -= s1r; yi[w1] -= s1i;
+                    yr[w2] -= s2r; yi[w2] -= s2i;
+                    yr[w3] -= s3r; yi[w3] -= s3i;
+                }
+            }
+#endif
+            for (; r < F; ++r)
+            {
+                const double *lrr = Lr + (size_t)r * l_ld, *lri = Li + (size_t)r * l_ld;
+                double sr = 0.0, si = 0.0;
+                _uint_t c = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+                if (bs >= 4U)
+                {
+                    __m256d ar = _mm256_setzero_pd(), ai = _mm256_setzero_pd();
+                    for (; c + 3U < bs; c += 4U)
+                    {
+                        __m256d lrv = _mm256_loadu_pd(lrr + c), liv = _mm256_loadu_pd(lri + c);
+                        __m256d xrv = _mm256_loadu_pd(lr_v + c), xiv = _mm256_loadu_pd(li_v + c);
+                        ar = _mm256_fmadd_pd(lrv, xrv, ar); ar = _mm256_fnmadd_pd(liv, xiv, ar);
+                        ai = _mm256_fmadd_pd(lrv, xiv, ai); ai = _mm256_fmadd_pd(liv, xrv, ai);
+                    }
+                    double t[4];
+                    _mm256_storeu_pd(t, ar); sr = (t[0] + t[1]) + (t[2] + t[3]);
+                    _mm256_storeu_pd(t, ai); si = (t[0] + t[1]) + (t[2] + t[3]);
+                }
+#endif
+                for (; c < bs; ++c)
                 {
                     sr += lrr[c] * lr_v[c] - lri[c] * li_v[c];
                     si += lrr[c] * li_v[c] + lri[c] * lr_v[c];
                 }
+                yr[rg[r]] -= sr;
+                yi[rg[r]] -= si;
             }
-            yr[rg[r]] -= sr;
-            yi[rg[r]] -= si;
         }
         if (lr_v != loc_r) free(lr_v);
         if (li_v != loc_i) free(li_v);
@@ -3187,14 +3653,33 @@ static int cmf_dp_solve(NicsLUContext *ctx, NicsCMFPlan *p, const _double_t *b, 
         const _uint_t *cg = sn->dp_col_gid;
         const double *dinv = sn->dp_diag_inv;
 
-        if (cb > t_cap)
+        if (bs == 1U)
+        {
+            double sr = yr[rg[0]], si = yi[rg[0]];
+            for (_uint_t j = 0; j < cb; ++j)
+            {
+                _uint_t col = cg[1U + j];
+                double ur = Ur[1U + j], ui = Ui[1U + j];
+                double xrv = xr[col], xiv = xi[col];
+                sr -= ur * xrv - ui * xiv;
+                si -= ur * xiv + ui * xrv;
+            }
+            double ir = dinv[0], ii = dinv[1];
+            xr[cg[0]] = sr * ir - si * ii;
+            xi[cg[0]] = sr * ii + si * ir;
+            continue;
+        }
+
+        if (cb > p->dp_t_cap)
         {
             double *ntr = (double *)malloc((size_t)cb * sizeof(double));
             double *nti = (double *)malloc((size_t)cb * sizeof(double));
-            if (!ntr || !nti) { free(ntr); free(nti); free(xr); free(xi); free(tr_buf); free(ti_buf); return NICS_ERR_OOM; }
-            free(tr_buf); free(ti_buf);
-            tr_buf = ntr; ti_buf = nti; t_cap = cb;
+            if (!ntr || !nti) { free(ntr); free(nti); return NICS_ERR_OOM; }
+            free(p->dp_tr); free(p->dp_ti);
+            p->dp_tr = ntr; p->dp_ti = nti; p->dp_t_cap = cb;
         }
+        double *tr_buf = p->dp_tr;
+        double *ti_buf = p->dp_ti;
         for (_uint_t j = 0; j < cb; ++j)
         {
             tr_buf[j] = xr[cg[bs + j]];
@@ -3202,31 +3687,139 @@ static int cmf_dp_solve(NicsLUContext *ctx, NicsCMFPlan *p, const _double_t *b, 
         }
         double *xlr = (bs <= 512U) ? loc_r : (double *)malloc((size_t)bs * sizeof(double));
         double *xli = (bs <= 512U) ? loc_i : (double *)malloc((size_t)bs * sizeof(double));
-        if (!xlr || !xli) { if (xlr != loc_r) free(xlr); if (xli != loc_i) free(xli); free(xr); free(xi); free(tr_buf); free(ti_buf); return NICS_ERR_OOM; }
+        if (!xlr || !xli) { if (xlr != loc_r) free(xlr); if (xli != loc_i) free(xli); return NICS_ERR_OOM; }
 
+        for (_uint_t r = 0; r < bs; ++r) { xlr[r] = yr[rg[r]]; xli[r] = yi[rg[r]]; }
+
+        /* Subtract U12 * x_cb into xlr/xli before U11 back-substitution */
+        if (cb > 0)
+        {
+            _uint_t r = 0;
+#ifdef NICS_CMF_CAN_AVX512
+            if (use512 && cb >= 64U)
+            {
+                for (; r < bs; ++r)
+                {
+                    const double *urr = Ur + (size_t)r * u_ld + bs, *uri = Ui + (size_t)r * u_ld + bs;
+                    double dr = 0.0, di = 0.0;
+                    cmf_zdot_avx512(urr, uri, tr_buf, ti_buf, cb, &dr, &di);
+                    xlr[r] -= dr; xli[r] -= di;
+                }
+            }
+            else
+#endif
+            {
+#if defined(__AVX2__) && defined(__FMA__)
+                if (cb >= 4U)
+                {
+                    for (; r + 3U < bs; r += 4U)
+                    {
+                        const double *ur0 = Ur + (size_t)r * u_ld + bs, *ui0 = Ui + (size_t)r * u_ld + bs;
+                        const double *ur1 = ur0 + u_ld, *ui1 = ui0 + u_ld;
+                        const double *ur2 = ur1 + u_ld, *ui2 = ui1 + u_ld;
+                        const double *ur3 = ur2 + u_ld, *ui3 = ui2 + u_ld;
+                        __m256d a0r = _mm256_setzero_pd(), a0i = _mm256_setzero_pd();
+                        __m256d a1r = _mm256_setzero_pd(), a1i = _mm256_setzero_pd();
+                        __m256d a2r = _mm256_setzero_pd(), a2i = _mm256_setzero_pd();
+                        __m256d a3r = _mm256_setzero_pd(), a3i = _mm256_setzero_pd();
+                        _uint_t j = 0;
+                        for (; j + 3U < cb; j += 4U)
+                        {
+                            __m256d xrv = _mm256_loadu_pd(tr_buf + j), xiv = _mm256_loadu_pd(ti_buf + j);
+                            __m256d urv, uiv;
+                            urv = _mm256_loadu_pd(ur0 + j); uiv = _mm256_loadu_pd(ui0 + j);
+                            a0r = _mm256_fmadd_pd(urv, xrv, a0r); a0r = _mm256_fnmadd_pd(uiv, xiv, a0r);
+                            a0i = _mm256_fmadd_pd(urv, xiv, a0i); a0i = _mm256_fmadd_pd(uiv, xrv, a0i);
+                            urv = _mm256_loadu_pd(ur1 + j); uiv = _mm256_loadu_pd(ui1 + j);
+                            a1r = _mm256_fmadd_pd(urv, xrv, a1r); a1r = _mm256_fnmadd_pd(uiv, xiv, a1r);
+                            a1i = _mm256_fmadd_pd(urv, xiv, a1i); a1i = _mm256_fmadd_pd(uiv, xrv, a1i);
+                            urv = _mm256_loadu_pd(ur2 + j); uiv = _mm256_loadu_pd(ui2 + j);
+                            a2r = _mm256_fmadd_pd(urv, xrv, a2r); a2r = _mm256_fnmadd_pd(uiv, xiv, a2r);
+                            a2i = _mm256_fmadd_pd(urv, xiv, a2i); a2i = _mm256_fmadd_pd(uiv, xrv, a2i);
+                            urv = _mm256_loadu_pd(ur3 + j); uiv = _mm256_loadu_pd(ui3 + j);
+                            a3r = _mm256_fmadd_pd(urv, xrv, a3r); a3r = _mm256_fnmadd_pd(uiv, xiv, a3r);
+                            a3i = _mm256_fmadd_pd(urv, xiv, a3i); a3i = _mm256_fmadd_pd(uiv, xrv, a3i);
+                        }
+                        double t[4];
+                        double d0r, d0i, d1r, d1i, d2r, d2i, d3r, d3i;
+                        _mm256_storeu_pd(t, a0r); d0r = (t[0] + t[1]) + (t[2] + t[3]);
+                        _mm256_storeu_pd(t, a0i); d0i = (t[0] + t[1]) + (t[2] + t[3]);
+                        _mm256_storeu_pd(t, a1r); d1r = (t[0] + t[1]) + (t[2] + t[3]);
+                        _mm256_storeu_pd(t, a1i); d1i = (t[0] + t[1]) + (t[2] + t[3]);
+                        _mm256_storeu_pd(t, a2r); d2r = (t[0] + t[1]) + (t[2] + t[3]);
+                        _mm256_storeu_pd(t, a2i); d2i = (t[0] + t[1]) + (t[2] + t[3]);
+                        _mm256_storeu_pd(t, a3r); d3r = (t[0] + t[1]) + (t[2] + t[3]);
+                        _mm256_storeu_pd(t, a3i); d3i = (t[0] + t[1]) + (t[2] + t[3]);
+                        for (; j < cb; ++j)
+                        {
+                            double xv = tr_buf[j], yv = ti_buf[j];
+                            d0r += ur0[j] * xv - ui0[j] * yv; d0i += ur0[j] * yv + ui0[j] * xv;
+                            d1r += ur1[j] * xv - ui1[j] * yv; d1i += ur1[j] * yv + ui1[j] * xv;
+                            d2r += ur2[j] * xv - ui2[j] * yv; d2i += ur2[j] * yv + ui2[j] * xv;
+                            d3r += ur3[j] * xv - ui3[j] * yv; d3i += ur3[j] * yv + ui3[j] * xv;
+                        }
+                        xlr[r] -= d0r; xli[r] -= d0i;
+                        xlr[r + 1] -= d1r; xli[r + 1] -= d1i;
+                        xlr[r + 2] -= d2r; xli[r + 2] -= d2i;
+                        xlr[r + 3] -= d3r; xli[r + 3] -= d3i;
+                    }
+                }
+#endif
+                for (; r < bs; ++r)
+                {
+                    const double *urr = Ur + (size_t)r * u_ld + bs, *uri = Ui + (size_t)r * u_ld + bs;
+                    double dr = 0.0, di = 0.0;
+                    _uint_t j = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+                    if (cb >= 4U)
+                    {
+                        __m256d ar = _mm256_setzero_pd(), ai = _mm256_setzero_pd();
+                        for (; j + 3U < cb; j += 4U)
+                        {
+                            __m256d urv = _mm256_loadu_pd(urr + j), uiv = _mm256_loadu_pd(uri + j);
+                            __m256d xrv = _mm256_loadu_pd(tr_buf + j), xiv = _mm256_loadu_pd(ti_buf + j);
+                            ar = _mm256_fmadd_pd(urv, xrv, ar); ar = _mm256_fnmadd_pd(uiv, xiv, ar);
+                            ai = _mm256_fmadd_pd(urv, xiv, ai); ai = _mm256_fmadd_pd(uiv, xrv, ai);
+                        }
+                        double t[4];
+                        _mm256_storeu_pd(t, ar); dr = (t[0] + t[1]) + (t[2] + t[3]);
+                        _mm256_storeu_pd(t, ai); di = (t[0] + t[1]) + (t[2] + t[3]);
+                    }
+#endif
+                    for (; j < cb; ++j)
+                    {
+                        dr += urr[j] * tr_buf[j] - uri[j] * ti_buf[j];
+                        di += urr[j] * ti_buf[j] + uri[j] * tr_buf[j];
+                    }
+                    xlr[r] -= dr; xli[r] -= di;
+                }
+            }
+        }
+
+        /* U11 back-substitution */
         for (_uint_t r = bs; r > 0; )
         {
             --r;
             const double *urr = Ur + (size_t)r * u_ld, *uri = Ui + (size_t)r * u_ld;
-            double sr = yr[rg[r]], si = yi[rg[r]];
-            if (cb > 0)
+            double sr = xlr[r], si = xli[r];
+            _uint_t c = r + 1U;
+#if defined(__AVX2__) && defined(__FMA__)
+            if (bs - c >= 4U)
             {
-                double dr = 0.0, di = 0.0;
-#ifdef NICS_CMF_CAN_AVX512
-                if (cmf_use_avx512f() && cb >= 8U)
-                    cmf_zdot_avx512(urr + bs, uri + bs, tr_buf, ti_buf, cb, &dr, &di);
-                else
-#endif
+                __m256d ar = _mm256_setzero_pd(), ai = _mm256_setzero_pd();
+                for (; c + 3U < bs; c += 4U)
                 {
-                    for (_uint_t j = 0; j < cb; ++j)
-                    {
-                        dr += urr[bs + j] * tr_buf[j] - uri[bs + j] * ti_buf[j];
-                        di += urr[bs + j] * ti_buf[j] + uri[bs + j] * tr_buf[j];
-                    }
+                    __m256d urv = _mm256_loadu_pd(urr + c), uiv = _mm256_loadu_pd(uri + c);
+                    __m256d xrv = _mm256_loadu_pd(xlr + c), xiv = _mm256_loadu_pd(xli + c);
+                    ar = _mm256_fmadd_pd(urv, xrv, ar); ar = _mm256_fnmadd_pd(uiv, xiv, ar);
+                    ai = _mm256_fmadd_pd(urv, xiv, ai); ai = _mm256_fmadd_pd(uiv, xrv, ai);
                 }
-                sr -= dr; si -= di;
+                double t[4];
+                _mm256_storeu_pd(t, ar); sr -= (t[0] + t[1]) + (t[2] + t[3]);
+                _mm256_storeu_pd(t, ai); si -= (t[0] + t[1]) + (t[2] + t[3]);
             }
-            for (_uint_t c = r + 1; c < bs; ++c)
+#endif
+            for (; c < bs; ++c)
             {
                 sr -= urr[c] * xlr[c] - uri[c] * xli[c];
                 si -= urr[c] * xli[c] + uri[c] * xlr[c];
@@ -3248,7 +3841,6 @@ static int cmf_dp_solve(NicsLUContext *ctx, NicsCMFPlan *p, const _double_t *b, 
         x[2 * orig_c + 1] = cs * xi[k];
     }
 
-    free(xr); free(xi); free(tr_buf); free(ti_buf);
     return NICS_OK;
 }
 

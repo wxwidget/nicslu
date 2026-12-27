@@ -666,7 +666,7 @@ int nics_et_build(NicsLUContext *ctx)
     _uint_t n = ctx->n;
     nics_et_free(ctx);
 
-    if (!ctx || ctx->is_complex || ctx->mf_valid || ctx->tail_dense_valid || ctx->btf_active)
+    if (!ctx || ctx->is_complex || (ctx->mf_valid && !(ctx->mf_is_ext && nics_mf_real_ext_is_flat(ctx))) || ctx->tail_dense_valid || ctx->btf_active)
         return NICS_OK;
     if (!ctx->has_sym_lu || !ctx->use_flat_lu || n < 4000U)
         return NICS_OK;

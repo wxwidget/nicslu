@@ -259,10 +259,11 @@ __attribute__((target("avx512f,fma")))
 static void rmfe_extend_add_avx512(
     double * __restrict F, size_t f_ld,
     const double * __restrict CB, size_t c_ld,
-    const _uint_t * __restrict rel, _uint_t mc)
+    const _uint_t * __restrict rel, _uint_t mc,
+    _uint_t r0, _uint_t r1)
 {
     _uint_t i, j;
-    for (i = 0; i < mc; ++i)
+    for (i = r0; i < r1; ++i)
     {
         double * __restrict fr = F + (size_t)rel[i] * f_ld;
         const double * __restrict cr = CB + (size_t)i * c_ld;
@@ -404,21 +405,31 @@ static void rmfe_dtrsm_u(
     }
 }
 
-static void rmfe_extend_add(
+static void rmfe_extend_add_rows(
     double * __restrict F, size_t f_ld,
     const double * __restrict CB, size_t c_ld,
-    const _uint_t * __restrict rel, _uint_t mc)
+    const _uint_t * __restrict rel, _uint_t mc,
+    _uint_t r0, _uint_t r1)
 {
     _uint_t i, j;
+    if (r0 >= r1) return;
 #ifdef NICS_RMFE_CAN_AVX512
-    if (rmfe_use_avx512f() && mc >= 8U) { rmfe_extend_add_avx512(F, f_ld, CB, c_ld, rel, mc); return; }
+    if (rmfe_use_avx512f() && mc >= 8U) { rmfe_extend_add_avx512(F, f_ld, CB, c_ld, rel, mc, r0, r1); return; }
 #endif
-    for (i = 0; i < mc; ++i)
+    for (i = r0; i < r1; ++i)
     {
         double * __restrict fr = F + (size_t)rel[i] * f_ld;
         const double * __restrict cr = CB + (size_t)i * c_ld;
         for (j = 0; j < mc; ++j) fr[rel[j]] += cr[j];
     }
+}
+
+static void rmfe_extend_add(
+    double * __restrict F, size_t f_ld,
+    const double * __restrict CB, size_t c_ld,
+    const _uint_t * __restrict rel, _uint_t mc)
+{
+    rmfe_extend_add_rows(F, f_ld, CB, c_ld, rel, mc, 0, mc);
 }
 
 /* ============================================================================
@@ -444,6 +455,8 @@ typedef struct {
     double  *l_data;      /* (bs + m) * l_ld: [L11 ; L21] */
     double  *spine_cb;    /* m * cb_ld */
     _uint_t  in_spine;
+    _uint_t  l_ext_off;
+    _uint_t  l_ext_cnt;
     double   subtree_flops;
 } NicsRMFESN;
 
@@ -507,6 +520,13 @@ typedef struct {
     double     *u_pool;
     double     *l_pool;
     _uint_t    *col_pool;
+
+    /* Direct-to-flat-CSR extraction mode (avoids bloated symmetric pools on chordal-expanded matrices) */
+    int         extract_to_flat;
+    uint16_t   *u_loc_col;
+    _uint_t    *l_ext_dst;
+    uint16_t   *l_ext_r;
+    uint16_t   *l_ext_c;
 } NicsRMFEPlan;
 
 void nics_mf_free_real_ext(NicsLUContext *ctx)
@@ -524,6 +544,10 @@ void nics_mf_free_real_ext(NicsLUContext *ctx)
     free(p->u_pool);
     free(p->l_pool);
     free(p->col_pool);
+    free(p->u_loc_col);
+    free(p->l_ext_dst);
+    free(p->l_ext_r);
+    free(p->l_ext_c);
     free(p->r2s);
     free(p->children);
     free(p->rel_pos);
@@ -688,7 +712,7 @@ static int rmfe_build_sym_u(
         size_t l_off = (ctx->nnz_l > n) ? (ctx->nnz_l - n) : 0;
         size_t u_off = (ctx->nnz_u > n) ? (ctx->nnz_u - n) : 0;
         size_t max_off = (l_off > u_off) ? l_off : u_off;
-        if (max_off > 0 && tot_u > max_off + max_off / 2U)
+        if (max_off > 0 && tot_u > max_off + (max_off * 58ULL) / 100ULL)
         {
             free(lo_ap); free(lo_ai); free(par); free(mark); free(ucnt); free(sym_ap);
             return -1; /* excessive asymmetric fill expansion -> stay with asymmetric CSR */
@@ -935,6 +959,108 @@ int nics_mf_build_real_ext(NicsLUContext *ctx)
         sns[s].cols = sns[s].m ? (p->col_pool + sns[s].ch_off) : NULL;
 
     {
+        size_t l_off = (ctx->nnz_l > n) ? (ctx->nnz_l - n) : 0;
+        size_t u_off = (ctx->nnz_u > n) ? (ctx->nnz_u - n) : 0;
+        size_t max_off = (l_off > u_off) ? l_off : u_off;
+        int want_flat = 0;
+        if (own_sym && max_off > 0 && sym_off > max_off + max_off / 4U &&
+            ((uint64_t)ctx->lu_u_ap[n] >> 32) == 0ULL &&
+            ((uint64_t)ctx->lu_l_ap[n] >> 32) == 0ULL)
+        {
+            want_flat = 1;
+            for (s = 0; s < p->nsn; ++s)
+            {
+                if ((size_t)sns[s].bs + (size_t)sns[s].m > 65535U)
+                {
+                    want_flat = 0;
+                    break;
+                }
+            }
+        }
+        p->extract_to_flat = want_flat;
+    }
+
+    if (p->extract_to_flat)
+    {
+        size_t tot_u_csr = (size_t)ctx->lu_u_ap[n];
+        size_t tot_l_ext = (size_t)ctx->lu_l_ap[n];
+        uint16_t *u_loc_col = (uint16_t *)malloc((tot_u_csr ? tot_u_csr : 1) * sizeof(uint16_t));
+        _uint_t  *l_ext_dst = (_uint_t *)malloc((tot_l_ext ? tot_l_ext : 1) * sizeof(_uint_t));
+        uint16_t *l_ext_r   = (uint16_t *)malloc((tot_l_ext ? tot_l_ext : 1) * sizeof(uint16_t));
+        uint16_t *l_ext_c   = (uint16_t *)malloc((tot_l_ext ? tot_l_ext : 1) * sizeof(uint16_t));
+        _uint_t  *tmp_row   = (_uint_t *)malloc((tot_l_ext ? tot_l_ext : 1) * sizeof(_uint_t));
+        _uint_t  *l_cur     = (_uint_t *)malloc((size_t)(p->nsn ? p->nsn : 1) * sizeof(_uint_t));
+        _uint_t  *pm        = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+        p->u_loc_col = u_loc_col;
+        p->l_ext_dst = l_ext_dst;
+        p->l_ext_r   = l_ext_r;
+        p->l_ext_c   = l_ext_c;
+        if (!u_loc_col || !l_ext_dst || !l_ext_r || !l_ext_c || !tmp_row || !l_cur || !pm)
+        {
+            free(tmp_row); free(l_cur); free(pm);
+            goto FAIL;
+        }
+        /* Pass 1: count L entries per source supernode */
+        for (_uint_t row = 0; row < n; ++row)
+        {
+            for (_uint_t q = ctx->lu_l_ap[row]; q < ctx->lu_l_ap[row + 1]; ++q)
+                sns[r2s[ctx->lu_l_ai[q]]].l_ext_cnt++;
+        }
+        size_t loff = 0;
+        for (s = 0; s < p->nsn; ++s)
+        {
+            sns[s].l_ext_off = (_uint_t)loff;
+            l_cur[s] = (_uint_t)loff;
+            loff += sns[s].l_ext_cnt;
+            sns[s].u_data = NULL;
+            sns[s].l_data = NULL;
+        }
+        /* Pass 2: scatter L entries grouped by source supernode */
+        for (_uint_t row = 0; row < n; ++row)
+        {
+            for (_uint_t q = ctx->lu_l_ap[row]; q < ctx->lu_l_ap[row + 1]; ++q)
+            {
+                _uint_t lc = ctx->lu_l_ai[q];
+                _uint_t sid = r2s[lc];
+                _uint_t idx = l_cur[sid]++;
+                l_ext_dst[idx] = q;
+                l_ext_c[idx] = (uint16_t)(lc - sns[sid].s0);
+                tmp_row[idx] = row;
+            }
+        }
+        /* Pass 3: resolve local column/row offsets in O(nnz) via pos_map (zero binary search) */
+        for (_uint_t i = 0; i < n; ++i) pm[i] = NICS_EMPTY;
+        for (s = 0; s < p->nsn; ++s)
+        {
+            const NicsRMFESN *sn = &sns[s];
+            _uint_t bs = sn->bs, m = sn->m, s0 = sn->s0;
+            for (_uint_t q = 0; q < bs; ++q) pm[s0 + q] = q;
+            for (_uint_t q = 0; q < m; ++q)  pm[sn->cols[q]] = bs + q;
+            for (_uint_t r = 0; r < bs; ++r)
+            {
+                _uint_t row = s0 + r;
+                for (_uint_t q = ctx->lu_u_ap[row]; q < ctx->lu_u_ap[row + 1]; ++q)
+                {
+                    _uint_t pos = pm[ctx->lu_u_ai[q]];
+                    if (pos == NICS_EMPTY) { free(tmp_row); free(l_cur); free(pm); goto FAIL; }
+                    u_loc_col[q] = (uint16_t)pos;
+                }
+            }
+            for (_uint_t e = sn->l_ext_off; e < sn->l_ext_off + sn->l_ext_cnt; ++e)
+            {
+                _uint_t pos = pm[tmp_row[e]];
+                if (pos == NICS_EMPTY) { free(tmp_row); free(l_cur); free(pm); goto FAIL; }
+                l_ext_r[e] = (uint16_t)pos;
+            }
+            for (_uint_t q = 0; q < bs; ++q) pm[s0 + q] = NICS_EMPTY;
+            for (_uint_t q = 0; q < m; ++q)  pm[sn->cols[q]] = NICS_EMPTY;
+        }
+        free(tmp_row);
+        free(l_cur);
+        free(pm);
+    }
+    else
+    {
         size_t tot_u = 0, tot_l = 0;
         void *pu = NULL, *pl = NULL;
         for (s = 0; s < p->nsn; ++s)
@@ -1101,7 +1227,7 @@ int nics_mf_build_real_ext(NicsLUContext *ctx)
         en_head       = (_uint_t *)calloc((size_t)p->nsn, sizeof(_uint_t));
         if (!p->subtrees || !p->spine_list || !en_head) goto FAIL;
 
-        double max_sub = tot_fl * 0.22;
+        double max_sub = tot_fl * (ctx->btf_active ? 0.22 : 0.12);
         if (max_sub < 2e5) max_sub = 2e5;
         for (s = p->nsn; s > 0; --s)
         {
@@ -1462,13 +1588,38 @@ static int rmfe_check_u_row_stab(
     return NICS_OK;
 }
 
-static void rmfe_extract_factors_and_cb(const NicsRMFESN *sn, const double *F, double *cb_out)
+static void rmfe_extract_factors_and_cb(
+    NicsLUContext *ctx, const NicsRMFEPlan *p, const NicsRMFESN *sn,
+    const double *F, double *cb_out)
 {
     _uint_t bs = sn->bs, m = sn->m, dim = bs + m, ld = sn->f_ld, r;
-    for (r = 0; r < bs; ++r)
-        memcpy(sn->u_data + (size_t)r * sn->u_ld, F + (size_t)r * ld, (size_t)dim * sizeof(double));
-    for (r = 0; r < dim; ++r)
-        memcpy(sn->l_data + (size_t)r * sn->l_ld, F + (size_t)r * ld, (size_t)bs * sizeof(double));
+    if (p->extract_to_flat)
+    {
+        const _uint_t * __restrict u_ap = ctx->lu_u_ap;
+        const uint16_t * __restrict u_loc = p->u_loc_col;
+        double * __restrict u_ax = ctx->lu_u_ax;
+        double * __restrict l_ax = ctx->lu_l_ax;
+        const _uint_t * __restrict l_dst = p->l_ext_dst;
+        const uint16_t * __restrict l_r = p->l_ext_r;
+        const uint16_t * __restrict l_c = p->l_ext_c;
+        _uint_t e, ee = sn->l_ext_off + sn->l_ext_cnt;
+        for (r = 0; r < bs; ++r)
+        {
+            _uint_t row = sn->s0 + r;
+            const double * __restrict fr = F + (size_t)r * ld;
+            _uint_t q = u_ap[row], qe = u_ap[row + 1];
+            for (; q < qe; ++q) u_ax[q] = fr[u_loc[q]];
+        }
+        for (e = sn->l_ext_off; e < ee; ++e)
+            l_ax[l_dst[e]] = F[(size_t)l_r[e] * ld + l_c[e]];
+    }
+    else
+    {
+        for (r = 0; r < bs; ++r)
+            memcpy(sn->u_data + (size_t)r * sn->u_ld, F + (size_t)r * ld, (size_t)dim * sizeof(double));
+        for (r = 0; r < dim; ++r)
+            memcpy(sn->l_data + (size_t)r * sn->l_ld, F + (size_t)r * ld, (size_t)bs * sizeof(double));
+    }
     if (m > 0 && cb_out)
     {
         for (r = 0; r < m; ++r)
@@ -1503,7 +1654,7 @@ static int rmfe_factor_front_serial(
                        F + (size_t)k0 * ld + k1, ld,
                        0, dim - k1, 0, dim - k1, k1 - k0);
     }
-    rmfe_extract_factors_and_cb(sn, F, cb_out);
+    rmfe_extract_factors_and_cb(ctx, p, sn, F, cb_out);
     return NICS_OK;
 }
 
@@ -1614,51 +1765,92 @@ void nics_mf_worker_real_ext_entry(NicsLUContext *ctx, int tid)
         double *F = p->spine_M;
         const _uint_t PB = 32U;
 
-        if (tid == 0)
-        {
-            double *cc_local[128];
-            double **cc = (sn->n_child <= 128) ? cc_local : (double **)malloc((size_t)sn->n_child * sizeof(double *));
-            if (!cc) __atomic_store_n(&p->par_err, NICS_ERR_OOM, __ATOMIC_RELEASE);
-            else
-            {
-                for (_uint_t ci = 0; ci < sn->n_child; ++ci)
-                    cc[ci] = p->sns[p->children[sn->ch_off + ci]].spine_cb;
-                rmfe_scatter_and_assemble(p, sn, F, ax, cc);
-                if (cc != cc_local) free(cc);
-            }
-        }
-        rmfe_barrier(p, nth);
-        if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
-
         if (dim < 96 || nth <= 1)
         {
             if (tid == 0)
             {
-                _uint_t sr = 0;
-                for (k0 = 0; k0 < bs; k0 += PB)
+                double *cc_local[128];
+                double **cc = (sn->n_child <= 128) ? cc_local : (double **)malloc((size_t)sn->n_child * sizeof(double *));
+                if (!cc) __atomic_store_n(&p->par_err, NICS_ERR_OOM, __ATOMIC_RELEASE);
+                else
                 {
-                    _uint_t k1 = (k0 + PB > bs) ? bs : (k0 + PB);
-                    int ret = rmfe_factor_panel_cols(ctx, sn, F, k0, k1, check_stab, &sr);
-                    if (ret != NICS_OK) { p->par_sing_row = sr; __atomic_store_n(&p->par_err, ret, __ATOMIC_RELEASE); break; }
-                    rmfe_dtrsm_u(F, ld, k0, k1 - k0, k1, dim);
-                    if (check_stab)
+                    _uint_t sr = 0;
+                    for (_uint_t ci = 0; ci < sn->n_child; ++ci)
+                        cc[ci] = p->sns[p->children[sn->ch_off + ci]].spine_cb;
+                    rmfe_scatter_and_assemble(p, sn, F, ax, cc);
+                    if (cc != cc_local) free(cc);
+                    for (k0 = 0; k0 < bs; k0 += PB)
                     {
-                        ret = rmfe_check_u_row_stab(ctx, sn, F, k0, k1, &sr);
+                        _uint_t k1 = (k0 + PB > bs) ? bs : (k0 + PB);
+                        int ret = rmfe_factor_panel_cols(ctx, sn, F, k0, k1, check_stab, &sr);
                         if (ret != NICS_OK) { p->par_sing_row = sr; __atomic_store_n(&p->par_err, ret, __ATOMIC_RELEASE); break; }
+                        rmfe_dtrsm_u(F, ld, k0, k1 - k0, k1, dim);
+                        if (check_stab)
+                        {
+                            ret = rmfe_check_u_row_stab(ctx, sn, F, k0, k1, &sr);
+                            if (ret != NICS_OK) { p->par_sing_row = sr; __atomic_store_n(&p->par_err, ret, __ATOMIC_RELEASE); break; }
+                        }
+                        rmfe_dgemm_sub(F + (size_t)k1 * ld + k1, ld,
+                                       F + (size_t)k1 * ld + k0, ld,
+                                       F + (size_t)k0 * ld + k1, ld,
+                                       0, dim - k1, 0, dim - k1, k1 - k0);
                     }
-                    rmfe_dgemm_sub(F + (size_t)k1 * ld + k1, ld,
-                                   F + (size_t)k1 * ld + k0, ld,
-                                   F + (size_t)k0 * ld + k1, ld,
-                                   0, dim - k1, 0, dim - k1, k1 - k0);
+                    if (__atomic_load_n(&p->par_err, __ATOMIC_RELAXED) == NICS_OK)
+                        rmfe_extract_factors_and_cb(ctx, p, sn, F, sn->spine_cb);
                 }
-                if (__atomic_load_n(&p->par_err, __ATOMIC_RELAXED) == NICS_OK)
-                    rmfe_extract_factors_and_cb(sn, F, sn->spine_cb);
             }
             rmfe_barrier(p, nth);
             if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
             continue;
         }
 
+        /* 1. Parallel zeroing of F */
+        {
+            _uint_t z0 = ((_uint_t)tid * dim) / (_uint_t)nth;
+            _uint_t z1 = ((_uint_t)(tid + 1) * dim) / (_uint_t)nth;
+            if (z0 < z1)
+                memset(F + (size_t)z0 * ld, 0, (size_t)(z1 - z0) * (size_t)ld * sizeof(double));
+        }
+        rmfe_barrier(p, nth);
+
+        /* 2. tid==0 scatters A entries and small children (m < 96) */
+        if (tid == 0)
+        {
+            _uint_t sc_e = sn->sc_off + sn->sc_cnt;
+            if (p->b_scale)
+            {
+                for (_uint_t q = sn->sc_off; q < sc_e; ++q)
+                    F[(size_t)p->b_r[q] * ld + p->b_c[q]] = ax[p->b_mp[q]] * p->b_scale[q];
+            }
+            else
+            {
+                for (_uint_t q = sn->sc_off; q < sc_e; ++q)
+                    F[(size_t)p->b_r[q] * ld + p->b_c[q]] = ax[p->b_mp[q]];
+            }
+            for (_uint_t ci = 0; ci < sn->n_child; ++ci)
+            {
+                const NicsRMFESN *ch = &p->sns[p->children[sn->ch_off + ci]];
+                if (ch->m > 0 && ch->m < 96U)
+                    rmfe_extend_add_rows(F, ld, ch->spine_cb, ch->cb_ld, p->rel_pos + ch->rel_off, ch->m, 0, ch->m);
+            }
+        }
+        rmfe_barrier(p, nth);
+
+        /* 3. Parallel extend-add for large children (m >= 96) */
+        for (_uint_t ci = 0; ci < sn->n_child; ++ci)
+        {
+            const NicsRMFESN *ch = &p->sns[p->children[sn->ch_off + ci]];
+            if (ch->m >= 96U)
+            {
+                _uint_t r0 = ((_uint_t)tid * ch->m) / (_uint_t)nth;
+                _uint_t r1 = ((_uint_t)(tid + 1) * ch->m) / (_uint_t)nth;
+                if (r0 < r1)
+                    rmfe_extend_add_rows(F, ld, ch->spine_cb, ch->cb_ld, p->rel_pos + ch->rel_off, ch->m, r0, r1);
+                rmfe_barrier(p, nth);
+            }
+        }
+
+        /* 4. Blocked panel LU: D11 on tid==0 -> fused parallel L21+U12 -> parallel DGEMM (+ fused last-panel spine_cb) */
         for (k0 = 0; k0 < bs; k0 += PB)
         {
             _uint_t k1 = (k0 + PB > bs) ? bs : (k0 + PB);
@@ -1666,25 +1858,42 @@ void nics_mf_worker_real_ext_entry(NicsLUContext *ctx, int tid)
 
             if (tid == 0)
             {
+                double *diag_inv = ctx->diag_inv;
+                int ret = NICS_OK;
                 _uint_t sr = 0;
-                int ret = rmfe_factor_panel_cols(ctx, sn, F, k0, k1, check_stab, &sr);
-                if (ret == NICS_OK && check_stab)
+                for (_uint_t k = k0; k < k1; ++k)
                 {
-                    for (_uint_t k = k0; k < k1; ++k)
+                    const double * __restrict fk = F + (size_t)k * ld;
+                    double piv = fk[k];
+                    if (nics_is_bad_double(piv))
+                    { sr = ctx->row_perm[sn->s0 + k]; ret = NICS_ERR_ABNORMAL_VAL; break; }
+                    if (piv == 0.0)
+                    { sr = ctx->row_perm[sn->s0 + k]; ret = NICS_ERR_NUM_SINGULAR; break; }
+                    double inv = 1.0 / piv;
+                    diag_inv[sn->s0 + k] = inv;
+                    if (check_stab)
                     {
-                        const double *fk = F + (size_t)k * ld;
-                        double thr = fabs(fk[k]) * 1e12;
+                        double thr = fabs(piv) * 1e12;
                         for (_uint_t c = k + 1; c < k1; ++c)
                         {
                             if (fabs(fk[c]) > thr)
-                            {
-                                sr = ctx->row_perm[sn->s0 + k];
-                                ret = NICS_ERR_NUM_SINGULAR;
-                                break;
-                            }
+                            { sr = ctx->row_perm[sn->s0 + k]; ret = NICS_ERR_NUM_SINGULAR; break; }
                         }
                         if (ret != NICS_OK) break;
                     }
+                    for (_uint_t r = k + 1; r < k1; ++r)
+                    {
+                        double * __restrict mr = F + (size_t)r * ld;
+                        double lv = mr[k] * inv;
+                        if (check_stab && fabs(lv) > 1e7)
+                        { sr = ctx->row_perm[sn->s0 + k]; ret = NICS_ERR_NUM_SINGULAR; break; }
+                        mr[k] = lv;
+                        if (lv != 0.0)
+                        {
+                            for (_uint_t c = k + 1; c < k1; ++c) mr[c] -= lv * fk[c];
+                        }
+                    }
+                    if (ret != NICS_OK) break;
                 }
                 if (ret != NICS_OK)
                 {
@@ -1698,29 +1907,60 @@ void nics_mf_worker_real_ext_entry(NicsLUContext *ctx, int tid)
             if (k1 < dim)
             {
                 _uint_t ncol = dim - k1;
-                _uint_t nblk16 = (ncol + 15U) / 16U;
-                _uint_t c0 = k1 + (((_uint_t)tid * nblk16) / (_uint_t)nth) * 16U;
-                _uint_t c1 = k1 + (((_uint_t)(tid + 1) * nblk16) / (_uint_t)nth) * 16U;
-                if (c0 > dim) c0 = dim;
-                if (c1 > dim) c1 = dim;
-                if (c0 < c1)
+                const double *diag_inv = ctx->diag_inv;
+                /* Fused parallel L21 solve (disjoint rows in [k1..dim)) */
                 {
-                    rmfe_dtrsm_u(F, ld, k0, kb, c0, c1);
-                    if (check_stab)
+                    _uint_t r0 = k1 + ((_uint_t)tid * ncol) / (_uint_t)nth;
+                    _uint_t r1 = k1 + ((_uint_t)(tid + 1) * ncol) / (_uint_t)nth;
+                    for (_uint_t r = r0; r < r1; ++r)
                     {
+                        double * __restrict mr = F + (size_t)r * ld;
                         for (_uint_t k = k0; k < k1; ++k)
                         {
-                            const double *fk = F + (size_t)k * ld;
-                            double thr = fabs(fk[k]) * 1e12;
-                            for (_uint_t c = c0; c < c1; ++c)
+                            double lv = mr[k] * diag_inv[sn->s0 + k];
+                            if (check_stab && fabs(lv) > 1e7)
                             {
-                                if (fabs(fk[c]) > thr)
+                                int exp = NICS_OK;
+                                if (__atomic_compare_exchange_n(&p->par_err, &exp, NICS_ERR_NUM_SINGULAR, 0,
+                                                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                    p->par_sing_row = ctx->row_perm[sn->s0 + k];
+                                break;
+                            }
+                            mr[k] = lv;
+                            if (lv != 0.0)
+                            {
+                                const double * __restrict fk = F + (size_t)k * ld;
+                                for (_uint_t c = k + 1; c < k1; ++c) mr[c] -= lv * fk[c];
+                            }
+                        }
+                    }
+                }
+                /* Fused parallel U12 solve (disjoint 16-col blocks in [k1..dim)) */
+                {
+                    _uint_t nblk16 = (ncol + 15U) / 16U;
+                    _uint_t c0 = k1 + (((_uint_t)tid * nblk16) / (_uint_t)nth) * 16U;
+                    _uint_t c1 = k1 + (((_uint_t)(tid + 1) * nblk16) / (_uint_t)nth) * 16U;
+                    if (c0 > dim) c0 = dim;
+                    if (c1 > dim) c1 = dim;
+                    if (c0 < c1)
+                    {
+                        rmfe_dtrsm_u(F, ld, k0, kb, c0, c1);
+                        if (check_stab)
+                        {
+                            for (_uint_t k = k0; k < k1; ++k)
+                            {
+                                const double *fk = F + (size_t)k * ld;
+                                double thr = fabs(fk[k]) * 1e12;
+                                for (_uint_t c = c0; c < c1; ++c)
                                 {
-                                    int exp = NICS_OK;
-                                    if (__atomic_compare_exchange_n(&p->par_err, &exp, NICS_ERR_NUM_SINGULAR, 0,
-                                                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                                        p->par_sing_row = ctx->row_perm[sn->s0 + k];
-                                    break;
+                                    if (fabs(fk[c]) > thr)
+                                    {
+                                        int exp = NICS_OK;
+                                        if (__atomic_compare_exchange_n(&p->par_err, &exp, NICS_ERR_NUM_SINGULAR, 0,
+                                                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                            p->par_sing_row = ctx->row_perm[sn->s0 + k];
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1739,30 +1979,57 @@ void nics_mf_worker_real_ext_entry(NicsLUContext *ctx, int tid)
                 if (r0 > nrow) r0 = nrow;
                 if (r1 > nrow) r1 = nrow;
                 if (r0 < r1)
+                {
                     rmfe_dgemm_sub(F + (size_t)k1 * ld + k1, ld,
                                    F + (size_t)k1 * ld + k0, ld,
                                    F + (size_t)k0 * ld + k1, ld,
                                    r0, r1, 0, nrow, kb);
+                    if (k1 == bs && m > 0 && sn->spine_cb)
+                    {
+                        for (_uint_t r = r0; r < r1; ++r)
+                            memcpy(sn->spine_cb + (size_t)r * sn->cb_ld, F + (size_t)(bs + r) * ld + bs, (size_t)m * sizeof(double));
+                    }
+                }
             }
-            rmfe_barrier(p, nth);
+            if (k1 < bs)
+                rmfe_barrier(p, nth);
         }
 
-        /* Parallel extraction of u_data, l_data, and spine_cb */
+        /* 5. Parallel extraction of u_data & l_data (or direct-to-flat CSR); spine_cb already copied in last panel */
         {
-            _uint_t u0 = ((_uint_t)tid * bs) / (_uint_t)nth;
-            _uint_t u1 = ((_uint_t)(tid + 1) * bs) / (_uint_t)nth;
-            for (_uint_t r = u0; r < u1; ++r)
-                memcpy(sn->u_data + (size_t)r * sn->u_ld, F + (size_t)r * ld, (size_t)dim * sizeof(double));
-            _uint_t l0 = ((_uint_t)tid * dim) / (_uint_t)nth;
-            _uint_t l1 = ((_uint_t)(tid + 1) * dim) / (_uint_t)nth;
-            for (_uint_t r = l0; r < l1; ++r)
-                memcpy(sn->l_data + (size_t)r * sn->l_ld, F + (size_t)r * ld, (size_t)bs * sizeof(double));
-            if (m > 0 && sn->spine_cb)
+            if (p->extract_to_flat)
             {
-                _uint_t m0 = ((_uint_t)tid * m) / (_uint_t)nth;
-                _uint_t m1 = ((_uint_t)(tid + 1) * m) / (_uint_t)nth;
-                for (_uint_t r = m0; r < m1; ++r)
-                    memcpy(sn->spine_cb + (size_t)r * sn->cb_ld, F + (size_t)(bs + r) * ld + bs, (size_t)m * sizeof(double));
+                const _uint_t * __restrict u_ap = ctx->lu_u_ap;
+                const uint16_t * __restrict u_loc = p->u_loc_col;
+                double * __restrict u_ax = ctx->lu_u_ax;
+                double * __restrict l_ax = ctx->lu_l_ax;
+                const _uint_t * __restrict l_dst = p->l_ext_dst;
+                const uint16_t * __restrict l_r = p->l_ext_r;
+                const uint16_t * __restrict l_c = p->l_ext_c;
+                _uint_t u0 = ((_uint_t)tid * bs) / (_uint_t)nth;
+                _uint_t u1 = ((_uint_t)(tid + 1) * bs) / (_uint_t)nth;
+                for (_uint_t r = u0; r < u1; ++r)
+                {
+                    _uint_t row = sn->s0 + r;
+                    const double * __restrict fr = F + (size_t)r * ld;
+                    _uint_t q = u_ap[row], qe = u_ap[row + 1];
+                    for (; q < qe; ++q) u_ax[q] = fr[u_loc[q]];
+                }
+                _uint_t e0 = sn->l_ext_off + (_uint_t)(((size_t)tid * sn->l_ext_cnt) / (size_t)nth);
+                _uint_t e1 = sn->l_ext_off + (_uint_t)(((size_t)(tid + 1) * sn->l_ext_cnt) / (size_t)nth);
+                for (_uint_t e = e0; e < e1; ++e)
+                    l_ax[l_dst[e]] = F[(size_t)l_r[e] * ld + l_c[e]];
+            }
+            else
+            {
+                _uint_t u0 = ((_uint_t)tid * bs) / (_uint_t)nth;
+                _uint_t u1 = ((_uint_t)(tid + 1) * bs) / (_uint_t)nth;
+                for (_uint_t r = u0; r < u1; ++r)
+                    memcpy(sn->u_data + (size_t)r * sn->u_ld, F + (size_t)r * ld, (size_t)dim * sizeof(double));
+                _uint_t l0 = ((_uint_t)tid * dim) / (_uint_t)nth;
+                _uint_t l1 = ((_uint_t)(tid + 1) * dim) / (_uint_t)nth;
+                for (_uint_t r = l0; r < l1; ++r)
+                    memcpy(sn->l_data + (size_t)r * sn->l_ld, F + (size_t)r * ld, (size_t)bs * sizeof(double));
             }
         }
         rmfe_barrier(p, nth);
@@ -2220,6 +2487,7 @@ int nics_mf_solve_real_ext(NicsLUContext *ctx, const _double_t *b, _double_t *x,
     (void)trans;
 
     if (!p || !ctx->factorized) return NICS_ERR_NOT_FACTORIZED;
+    if (p->extract_to_flat) return nics_solve_real(ctx, b, x);
     y = p->solve_y;
 
     for (k = 0; k < n; ++k)
@@ -2283,6 +2551,7 @@ void nics_mf_sync_real_ext_to_flat(NicsLUContext *ctx)
     NicsRMFEPlan *p = (NicsRMFEPlan *)ctx->mf_plan;
     _uint_t s;
     if (!p || !ctx->mf_dirty || !ctx->use_flat_lu) return;
+    if (p->extract_to_flat) { ctx->mf_dirty = 0; return; }
 
     for (s = 0; s < p->nsn; ++s)
     {
@@ -2348,4 +2617,10 @@ void nics_mf_sync_real_ext_to_flat(NicsLUContext *ctx)
         }
     }
     ctx->mf_dirty = 0;
+}
+
+int nics_mf_real_ext_is_flat(const NicsLUContext *ctx)
+{
+    if (!ctx || !ctx->mf_plan) return 0;
+    return ((const NicsRMFEPlan *)ctx->mf_plan)->extract_to_flat ? 1 : 0;
 }

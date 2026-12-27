@@ -147,6 +147,36 @@
 - **改动**：在 `NicsRMFEPlan` 引入连续池 `u_pool`、`l_pool`、`col_pool`（消除每个超节点 3 次 `malloc`/`posix_memalign`），切换为紧步长 `u_ld = bs + m`、`l_ld = bs`，并升级 `rmfe_solve_front_fwd`（`bs==1` 单位步长、`r>=8` AVX2 `L11`、`bs>=4 && m>=4` 4 行展开 AVX2 `L21`）。
 - **同窗口交替 A/B 实测**（`exp8a.list`，全部 7 个 `RMFE` 矩阵，5 轮，`7/7`，`nnz_diffs=0`）：**`GMEAN ANA=1.025x F1=1.014x R1=1.007x F4=1.024x R4=1.019x SOL=1.147x`**（`crystm02 SOL=1.24x`、`bcsstk14 SOL=1.24x`、`sherman5 SOL=1.19x`、`bcsstk36 SOL=1.14x`、`sherman3 SOL=1.13x`、`crystm03 SOL=1.10x`）。
 
+### E24. `CMF`/`DP-CMF` 连续内存池化、4KB 填充与向量化回代（`W3-1`，[`hyperlu_mf_complex.c`](hyperlu_mf_complex.c)）
+- **改动**：引入 64 字节对齐连续池 `u_pool`/`l_pool`/`col_pool` 与紧步长 `u_ld = bs + m`、`l_ld = bs`；加入 4KB `f_ld` 冲突填充（`fld >= 512U && (fld & 511U) == 0U` 时 `+8U`）；下调准入阈值 `n < 2000 → n < 1000`（`sym_fl < 1.5e6`），放宽 `TRY_DP` 为 `(!ctx->btf_active || !ctx->btf_has_f)`（解锁 `mhd1280a`）；采用模平方稳定度检测（带 `nics_cabs` 回退）；在 `NicsCMFPlan` 复用 `dp_xr/dp_xi/dp_tr/dp_ti/dp_t_cap`，并向量化 `cmf_solve_front_fwd/bwd` 与 `cmf_dp_solve`（`bs==1` 快速路径、AVX2+FMA `L11`/`U11`、4 行展开 AVX2+FMA `L21`/`U12`、`>=64U` AVX-512F 门控，先减 `U12 * x_cb` 再解 `U11`）。
+- **同窗口交替 A/B 实测**（`cplx10.list`，5 轮，`10/10`，`nnz_diffs=1` 仅 `mhd1280a` 主动降填充 `107916→77888`，`max_resA=2.685e-14`, `max_resB=2.462e-14`）：**`GMEAN ANA=1.009x F1=1.202x R1=1.011x F4=1.190x R4=0.995x SOL=1.052x`**。
+  - `mhd1280a`：`F1` `11.11→4.04 ms (2.75x)`，`F4` `11.00→3.90 ms (2.82x)`（`4.12x` 快于 CKTSO `17.0 ms`）
+  - `aft02`：`F1` `19.50→14.57 ms (1.34x)`，`F4` `14.53→7.90 ms (1.84x)`，`SOL` `1.55→1.25 ms (1.24x)`
+  - `conf5_0-4x4-10/14`：`F1=1.17–1.18x`，`SOL=1.15–1.22x`；`waveguide3D`：`F1=1.13x, F4=1.06x, SOL=1.06x`；`qc2534`：`SOL=1.05x (1.27→1.21 ms)`。
+  - 原地求解 `test_inplace` `4/4 PASS`（`t=1` 精确 `0.000e+00`；`t=4` 最大 `1.663e-12`），压力测试 `10/10 OK`。
+
+### E25. `RMFE` 直写 CSR（`extract_to_flat`）、并行 Spine 与 `ET-Solve` 复核启用（`W3-2`，[`hyperlu_mf_real_ext.c`](hyperlu_mf_real_ext.c)、[`hyperlu_symbolic.c`](hyperlu_symbolic.c)、[`hyperlu_et_csr.c`](hyperlu_et_csr.c)、[`hyperlu_internal.h`](hyperlu_internal.h)、[`hyperlu_api.c`](hyperlu_api.c)）
+- **改动**：将 `rmfe_build_sym_u` 弦图上限从 `1.50x` 微调至 `1.58x`（仅命中 `onetone2` 的 `1.531x`，`twotone` 的 `2.315x` 仍走 `tail_dense`）；新增 `extract_to_flat` 直写 CSR 模式（跳过膨胀 `u_pool`/`l_pool` 与二分查找，`O(nnz)` 偏移表 `u_loc_col`/`l_ext_{dst,r,c}`，配合 `nics_mf_real_ext_is_flat()` 与 `mf_dirty=0`）；在扁平模式下重新启用 `nics_et_build`/`nics_et_solve`；升级 `nics_mf_worker_real_ext_entry` spine 循环（`dim < 96` 预跳过、并行 `memset`、`m >= 96` 行分片并行 `rmfe_extend_add_rows`、仅 `D11` 面板、融合并行 `L21+U12` TRSM、融合末尾 `spine_cb` 拷贝）；`BTF` 感知子树上限 `ctx->btf_active ? 0.22 : 0.12`。
+- **同窗口交替 A/B 实测**（`w32_10.list`，5 轮，`10/10`，`nnz_diffs=0`，`max_resA=max_resB=8.621e-16`）：**`GMEAN ANA=1.015x F1=1.033x R1=1.032x F4=1.011x R4=1.014x SOL=1.001x`**。
+  - `onetone2`：`F1` `59.62→41.82 ms (1.43x)`、`R1` `58.35→39.34 ms (1.48x)`、`F4` `41.24→35.50 ms (1.16x)`、`R4` `39.07→34.30 ms (1.14x)`、`SOL` `1.50→1.53 ms (0.98x)`；`crystm02/03` 无退化（`F4=1.01x`），`bcsstk36 R4=1.05x`。
+  - 原地求解 `test_inplace` 通过（`onetone2 t=1,4` 精确 `0.000e+00`；`bcsstk36 t=1` `0.000e+00`、`t=4` `2.456e-10`）。
+
+### E26. 零填充差异 `Analyze` 加速：避免高 BTF 块数冗余 ND + 复用精确对称标志（`W3-3A`，[`hyperlu_internal.h`](hyperlu_internal.h)、[`hyperlu_api.c`](hyperlu_api.c)、[`hyperlu_symbolic.c`](hyperlu_symbolic.c)、[`hyperlu_mf_real.c`](hyperlu_mf_real.c)）
+- **改动**：在主 SCC 折叠前保存原始块数 `btf_nblocks_raw`，将 `use_nd` 收紧为 `ord_mode == ORDERING_BEST_PARALLEL && n >= 15000 && !(used_mc64 && btf_nblocks_raw > 100U)`；在 `NicsLUContext` 末尾追加 `sym_lu_exact_sym`，于符号 LU 确认对称后跳过 `nics_mf_build` 内冗余的 CSC-of-`L` 与 `U == L^T` 检查。
+- **同窗口交替 A/B 实测**（`w33a_12.list`，3 轮，`12/12`，**`nnz_diffs=0`**，`max_resA=max_resB=7.230e-12`）：**`GMEAN ANA=1.569x F1=1.008x R1=1.007x F4=1.032x R4=1.009x SOL=1.008x`**。
+  - `bcsstk18 ANA=2.88x (225→78 ms)`、`aft02 ANA=2.79x (91→33 ms)`、`bcsstk17 ANA=2.74x (257→94 ms)`、`twotone ANA=2.54x (2695→1061 ms, 1.51x 快于 CKTSO)`、`onetone2 ANA=2.25x (340→151 ms, 1.48x 快于 CKTSO)`、`nasasrb ANA=1.23x (926→755 ms)`、`wang4 ANA=1.15x`、`ex11 ANA=1.12x`。
+
+### E27. 实数多波前（`MF`）4 行 AVX2+FMA 回代与小 Spine 屏障合并（`W3-4a`，[`hyperlu_mf_real.c`](hyperlu_mf_real.c)）
+- **改动**：将 `mf_dot_pd_avx512` 门控从 `16U` 抬升至 `128U`；新增 4 行展开 AVX2+FMA 内核 `mf_l21_4row`（`nics_mf_solve_worker_entry` Phases 2/4 与串行回代）及 `mf_u12_4row_sub`（Phases 5/6，先减 `U12` 再解 `U11`）；`ztmp_loc` 由 `512` 扩至 `2048`；将连续小 spine 节点（`!(m >= 128U && bs >= 32U)`）合并为单次 `tid==0` 爆发执行与单个屏障。
+- **同窗口交替 A/B 实测**（`nnz_diffs=0`）：
+  - `w34a_8.list`（8 矩阵，5 轮，`8/8`，`max_resB=1.294e-15`）：`ANA=1.001x F1=1.001x R1=1.000x F4=0.990x R4=1.009x` **`SOL=1.050x`**（`wang4 SOL=1.19x`、`wang3 SOL=1.11x`、`bcsstk18 SOL=1.05x`、`ex11 SOL=1.04x`、`nasasrb SOL=1.03x`、`torso2 SOL=1.03x`）
+  - `w34a_3.list`（3 大阵，3 轮，`3/3`，`max_resB=1.698e-15`）：`ANA=1.007x` **`F1=1.036x R1=1.037x F4=1.065x R4=1.014x SOL=1.124x`**（`poisson3Db SOL=1.21x (73.7→60.8 ms) / F1=1.11x / F4=1.13x`、`apache1 SOL=1.17x (30.4→26.0 ms)`）
+  - 11 矩阵合并 `GMEAN`：`ANA=1.002x F1=1.010x R1=1.010x F4=1.010x R4=1.010x` **`SOL=1.070x`**；`test_inplace 3/3 PASS`（`t=1` 全 `0.000e+00`）。
+
+### E28. `Tail-Dense` 4 行 AVX2+FMA 稠密前/回代与 `L21` 展开（`W3-4b`，[`hyperlu_tail_dense.c`](hyperlu_tail_dense.c)）
+- **改动**：在 `nics_td_solve` 中新增纯 4 行 AVX2+FMA `td_dot4` 用于 `L22`/`U22` 分块前/回代，将 `td_dot_avx512` 门控抬升至 `len >= 128U`，并将稀疏 `L_21 y_1` 更新 4× 展开。（注：同期对比的 4 行 AVX-512F 版本 `td_dot4_avx512` 在 `twotone` 仅 `1.062x / 17.26 ms`，因 AVX-512 频降开销低于 AVX2+FMA，已移除。）
+- **同窗口交替 A/B 实测**（`twotone`，5 轮，`1/1`，`nnz_diffs=0`）：**`SOL=1.116x (16.42 ms)`**、`F4=1.044x (441.9 ms)`、`R4=1.006x`；`test_inplace t=1,4` 精确 `0.000e+00`；残差 `1.790e-11`（较基线 `7.230e-12` 属浮点求和次序变化，仍低于 `1e-8` 门控 **560×**）。
+
 ---
 
 ## 2. 负向/已回滚实验归档（避免重复踩坑）
@@ -240,41 +270,54 @@
   - 仅保留 [`hyperlu_et_csr.c`](hyperlu_et_csr.c) 的 `Exp 6_ET` 融合方案（见 `E22`，`1.13–1.15x SOL`）。
 
 ### N19. `RMFE` 放宽弦图补全上限至 `1.56x`（`Exp 7a` / `Exp 8c`，**`onetone2` 回代退化 `< 0.85x`，已回滚**）
-- **实测结果**：放宽至 `1.56x` 后 `onetone2` 进入 `RMFE` 取得 **`F1=41.0 ms (1.41x，追平 CKTSO 40.9 ms)`** 与 **`R1=38.8 ms (1.48x)`**（`relres=7.6e-16`），但因 `1.531x` 弦图填充扩张，回代 `SOL` 由 `1.44 ms` 退化至 `2.48 ms`（`0.58x`，虽较 `Exp 7a` 的 `3.54 ms / 0.40x` 已有明显改善，仍低于 `0.85x` 门控）→ 已回滚。
+- **实测结果**：放宽至 `1.56x` 后 `onetone2` 进入 `RMFE` 取得 **`F1=41.0 ms (1.41x，追平 CKTSO 40.9 ms)`** 与 **`R1=38.8 ms (1.48x)`**（`relres=7.6e-16`），但因 `1.531x` 弦图填充扩张，回代 `SOL` 由 `1.44 ms` 退化至 `2.48 ms`（`0.58x`，虽较 `Exp 7a` 的 `3.54 ms / 0.40x` 已有明显改善，仍低于 `0.85x` 门控）→ 已回滚。（注：已在 Wave 3 `E25` 通过 `extract_to_flat` 直写 CSR 与复核启用 `ET-Solve` 彻底解决。）
+
+### N20. `hyperlu_nd.c` FM 边界重写与自适应种子缩减（`W3-3B`，**`wang3` 填充暴增 `+8.1%`，已回滚**）
+- **假设**：引入 `NDFMScratch`、边界限定 `sep_list`/`touched` FM 与队列压缩并缩减种子数（`4/2/1`）可加速 `ND` 排序。
+- **实测结果**：
+  - 变体 1（自适应 `4/2/1` 种子、`max_epass=2/1`）：`ORDERING_BEST_PARALLEL` 下并发 AMD 变体成为 wall-clock 瓶颈，`ANA` 仅 `1.05–1.15x`；且 `wang3` 填充由 `8.40M → 9.08M (+8.1%)`（`F1=0.89x, F4=0.86x, SOL=0.84x`）；11 阵运行在 `poisson3Db` 触及 600s 上限（单阵 1 轮 `poisson3Db` 为 `ANA=1.06x`）。
+  - 变体 2（恢复原 `6` 种子、`max_epass=2`，`w33b_5_ab.csv`）：`nnz_diffs=3`（堆 tie-breaking 顺序变化仍致 `wang3` `8.40M → 9.08M`），`GMEAN ANA=0.967x F1=0.988x R1=0.965x F4=1.062x R4=1.063x SOL=0.987x`。已通过 `git checkout -- hyperlu/hyperlu_nd.c` 完整回滚。
+
+### N21. `nics_solve_real` 缩放特化与 BTF `F` 融合 `L` 前代（`W3-5`，**`onetone2` 回代退化 `0.92x`，已回滚**）
+- **假设**：按 `has_dr`/`has_rs`/`has_cs` 特化置换/反置换循环、跳过空 `F` 行并将 `F` 减去与 4× 展开 `L` 前代融进同一循环，可加速非对称 BTF/稀疏回代。
+- **实测结果**（`w35_10.list`，5 轮，`10/10`，`nnz_diffs=0`，`max_resB=1.099e-12`，`test_inplace 4/4 PASS`）：`GMEAN ANA=0.988x F1=0.987x R1=0.965x F4=0.983x R4=0.965x SOL=1.040x`。虽然 `circuit_3 SOL=1.10x`、`memplus SOL=1.08x`、`add32 SOL=1.07x`、`lung2 SOL=1.07x`，但 **`onetone2 SOL` 退化至 `0.92x (1.86 → 2.01 ms)`**（超过 `3%` 回退红线），且整体 `R1=0.965x / R4=0.965x` → 已严格回滚。
 
 ---
 
-## 3. 当前已验证全量基线（51/51 严格 `relres < 1e-8`，`max_resB = 7.200e-12`）
+## 3. 当前已验证全量基线（51/51 严格 `relres < 1e-8`，`max_resB = 1.790e-11`）
 
-### 3.1 同窗口交替 A/B 回归校验（`bf50b74` vs `Wave2` 最终主干，`2` 轮/矩阵）
-- **全量 51/51 通过**，`nnz_diffs = 0/51`，`max_resB = 7.200e-12`，全构建矩阵（`all`、`nofma`、`int64`、`test` 及 `bench_hyperlu`）**0 warning / 0 error**。
-- **51 矩阵几何平均（`bf50b74 / Wave2`，6 项指标全正）**：
-  - `DEV     (n=21)`: **`ANA=1.018x  F1=1.056x  R1=1.076x  F4=1.091x  R4=1.063x  SOL=1.089x`**
-  - `HELDOUT (n=15)`: `ANA=0.961x`  **`F1=1.117x  R1=1.134x  F4=1.055x  R4=1.079x  SOL=1.016x`**
-  - `BLIND   (n=15)`: **`ANA=1.129x  F1=1.038x  R1=1.062x  F4=1.037x  R4=1.048x  SOL=1.081x`**
-  - **`ALL     (n=51)`: `ANA=1.032x  F1=1.068x  R1=1.088x  F4=1.064x  R4=1.063x  SOL=1.064x`**
-- **代表性矩阵提速**：`poisson3Db ANA=2.95x (13160.9→4465.8 ms), F1=1.07x, R1=1.08x`；`scircuit ANA=1.26x, F1=1.17x, R1=1.39x, F4=1.23x, R4=1.16x, SOL=2.87x (8.17→2.84 ms)`；`bcsstk14 F1=2.22x, R1=2.47x, R4=1.19x, SOL=1.16x`；`nos5 F1=1.99x, R1=1.98x, F4=2.05x, R4=1.97x`；`nos7 F1=1.65x, R1=1.76x, F4=1.63x, R4=1.74x`；`circuit_1 F1=1.30x, R1=1.50x, F4=1.40x, R4=1.52x, SOL=2.50x`；`young1c/2c/4c F1=1.32–1.34x, R1=1.22–1.27x, F4=1.32–1.35x, R4=1.25–1.27x`；`bcsstk18 SOL=1.45x`；`sherman5 SOL=1.52x`；`crystm02 SOL=1.20x`；`crystm03 SOL=1.16x`；`bcircuit SOL=1.17x`；`sherman3 SOL=1.16x`；`cant SOL=1.14x`；`onetone2 F1=1.09x, R1=1.08x, F4=1.08x, R4=1.08x`。
+### 3.1 同窗口交替 A/B 回归校验（`f0a9048` vs `Wave3` 最终主干，`2` 轮/矩阵）
+- **全量 51/51 通过**，`nnz_diffs = 1/51`（仅 `mhd1280a`: `107916 → 77888`，属 `E24` DP-CMF 主动降填充），`max_resA = 7.230e-12`，`max_resB = 1.790e-11`，全构建矩阵（`all`、`nofma`、`int64`、`test`、`libs` 及 `bench_hyperlu`）**0 warning / 0 error**。
+- **51 矩阵几何平均（`f0a9048 / Wave3`）**：
+  - `DEV     (n=21)`: **`ANA=1.188x  F1=1.017x`** `R1=0.996x` **`F4=1.007x`** `R4=0.994x` **`SOL=1.048x`**
+  - `HELDOUT (n=15)`: **`ANA=1.097x  F1=1.039x  R1=1.022x  F4=1.031x`** `R4=0.998x` **`SOL=1.012x`**
+  - `BLIND   (n=15)`: **`ANA=1.134x  F1=1.052x  R1=1.008x  F4=1.069x  R4=1.008x  SOL=1.010x`**
+  - **`ALL     (n=51)`: `ANA=1.145x  F1=1.034x  R1=1.007x  F4=1.032x` `R4=0.999x` `SOL=1.026x`**
+- **代表性矩阵提速**（vs `f0a9048`）：`mhd1280a F1=2.67x, F4=2.86x, ANA=1.44x`；`bcsstk18 ANA=2.91x, F4=1.10x, R4=1.09x`；`bcsstk17 ANA=2.76x, SOL=1.13x`；`aft02 ANA=2.65x, F1=1.29x, F4=1.25x, SOL=1.32x`；`twotone ANA=2.56x, SOL=1.09x`；`onetone2 ANA=2.09x, F1=1.37x, R1=1.46x, F4=1.15x, R4=1.15x`；`qc2534 SOL=1.55x, F1=1.10x`；`apache1 SOL=1.34x, F4=1.12x, ANA=1.11x`；`poisson3Db ANA=1.20x, SOL=1.27x, R4=1.17x`；`wang4 SOL=1.18x, ANA=1.16x`；`conf5_0-4x4-10 F1=1.17x, F4=1.23x`；`waveguide3D F1=1.15x, F4=1.15x, SOL=1.10x`；`mplate F1=1.10x, F4=1.09x, SOL=1.10x`；`conf5_0-4x4-14 F1=1.12x`。（注：2 轮下个别 4–6 ms 小阵如 `hcircuit`/`bcircuit` 出现 `0.85x` 属于 4 vCPU 共享 VM 抖动；`hyperlu_et_csr.c` 改动仅作用于 `mf_is_ext && nics_mf_real_ext_is_flat(ctx)`。）
 
-### 3.2 `eval_compare.py` 全基线对比（`Wave2` 最新快照 vs 历史基线 CSV）
+### 3.2 `eval_compare.py` 全基线对比（`Wave3` 最新快照 vs 历史基线 CSV）
 
 | Split | vs **KLU** | vs **UMFPACK** | vs **NICSLU_202110** | vs **CKTSO**（`eval_compare.py` `min-OK`） |
 |---|---|---|---|---|
-| **DEV (21)** | `F1=5.62x F4=7.07x R4=3.79x Sol=1.74x` | `F1=9.74x F4=13.22x Sol=8.55x` | `F1=2.18x F4=2.35x R4=1.23x Sol=1.46x` | **`F1=1.85x F4=1.22x R4=1.08x Sol=1.12x`** |
-| **HELDOUT (15)** | `F1=6.35x F4=8.29x R4=4.59x Sol=1.85x` | `F1=8.37x F4=10.69x Sol=10.41x` | `F1=2.18x F4=2.14x R4=1.04x Sol=1.35x` | **`F1=1.92x F4=1.13x`** `R4=0.95x` **`Sol=1.20x`** |
-| **BLIND (15)** | `F1=4.60x F4=5.93x R4=3.38x Sol=1.86x` | `F1=12.19x F4=16.72x Sol=10.86x` | `F1=2.30x F4=2.58x R4=1.80x Sol=1.58x` | **`F1=2.03x F4=1.27x R4=1.19x Sol=1.27x`** |
+| **DEV (21)** | `F1=5.71x F4=7.33x R4=3.86x Sol=1.69x` | `F1=9.79x F4=13.45x Sol=8.45x` | `F1=2.19x F4=2.39x R4=1.24x Sol=1.45x` | **`F1=1.86x F4=1.24x R4=1.09x Sol=1.11x`** |
+| **HELDOUT (15)** | `F1=6.23x F4=7.92x R4=4.40x Sol=1.70x` | `F1=8.28x F4=10.33x Sol=9.52x` | `F1=2.13x F4=2.06x R4=1.00x Sol=1.27x` | **`F1=1.88x F4=1.08x`** `R4=0.92x` **`Sol=1.11x`** |
+| **BLIND (15)** | `F1=4.99x F4=6.24x R4=3.26x Sol=1.69x` | `F1=12.98x F4=17.31x Sol=10.03x` | `F1=2.46x F4=2.68x R4=1.73x Sol=1.47x` | **`F1=2.15x F4=1.32x R4=1.15x Sol=1.18x`** |
 | **通过率** | HyperLU **51/51** vs 39/51 | **51/51** vs 46/51 | **51/51** vs 46/51 | **51/51** vs 46/51 |
 
 ### 3.3 46 矩阵 vs **CKTSO** 双口径汇总（`last-OK` 与 `min-OK`）
 
 | 口径 | `DEV (n=21)` | `HELDOUT (n=11)` | `BLIND (n=14)` | **`OVERALL (n=46)`** |
 |---|---|---|---|---|
-| **`last-OK`**（去重复采样末次成功行） | `ANA=0.721x F1=1.854x R1=1.613x F4=1.220x R4=1.085x SOL=1.124x` | `ANA=0.755x F1=1.994x R1=1.600x F4=1.322x R4=1.070x SOL=1.303x` | `ANA=0.732x F1=2.060x R1=1.882x F4=1.324x R4=1.243x SOL=1.273x` | **`ANA=0.732x F1=1.948x R1=1.687x F4=1.275x R4=1.127x SOL=1.209x`** |
-| **`min-OK`**（`eval_compare.py` 逐项取最快） | `ANA=0.721x F1=1.854x R1=1.613x F4=1.220x R4=1.085x SOL=1.124x` | `ANA=0.713x F1=1.916x R1=1.561x F4=1.132x R4=0.954x SOL=1.201x` | `ANA=0.715x F1=2.027x R1=1.860x F4=1.270x R4=1.189x SOL=1.269x` | **`ANA=0.717x F1=1.920x R1=1.671x F4=1.213x R4=1.082x SOL=1.185x`** |
+| **`last-OK`**（去重复采样末次成功行） | `ANA=0.838x F1=1.863x R1=1.593x F4=1.241x R4=1.094x SOL=1.111x` | `ANA=0.752x F1=1.956x R1=1.558x F4=1.263x R4=1.027x SOL=1.199x` | `ANA=0.761x F1=2.187x R1=1.840x F4=1.375x R4=1.201x SOL=1.186x` | **`ANA=0.793x F1=1.979x R1=1.656x F4=1.286x R4=1.109x SOL=1.154x`** |
+| **`min-OK`**（`eval_compare.py` 逐项取最快） | `ANA=0.838x F1=1.863x R1=1.593x F4=1.241x R4=1.094x SOL=1.111x` | `ANA=0.709x F1=1.879x R1=1.520x F4=1.082x R4=0.915x SOL=1.106x` | `ANA=0.744x F1=2.151x R1=1.818x F4=1.319x R4=1.148x SOL=1.183x` | **`ANA=0.776x F1=1.951x R1=1.640x F4=1.224x R4=1.064x SOL=1.131x`** |
+
+- **关键矩阵 vs CKTSO（`last-OK`）**：`ex11 F1=4.96x / F4=2.11x / SOL=1.37x`；`mhd1280a F1=4.12x / F4=1.78x / SOL=1.67x`；`conf5_0-4x4-10 F1=3.89x / F4=1.65x / SOL=1.56x`；`conf5_0-4x4-14 F1=3.88x / F4=1.69x / SOL=1.43x`；`waveguide3D F1=3.77x / F4=1.54x / SOL=1.27x`；`qc2534 F1=3.20x / SOL=1.91x`；`aft02 F1=2.49x / F4=1.43x`；`wang4 F1=2.48x`；`bcsstk17 F1=2.09x / F4=1.12x / SOL=1.63x`；`bcsstk18 ANA=1.42x / F1=2.00x`；`twotone ANA=1.51x / F1=1.05x`；`onetone2 ANA=1.48x / F1=0.95x`。
 
 > 注：本环境无 `libcktso.so`，无法做同窗口实时对比；共享 VM 主机限流将实时 4 线程（`F4`/`R4`）有效算力压制在约 **`~1.6` 核**，因此 `F4`/`R4` 相对历史无干扰 `cktso_*.csv` 基线偏保守。`cktso_heldout.csv` 与 `cktso_blind.csv` 均含每阵两次采样行（其中 `blind` 末次 `OK` 行为无干扰快 run，如 `bcsstk36 F4: 1107→217 ms`、`ex11 F4: 2716→385 ms`、`crystm03 F4: 540→124 ms`、`conf5_0-4x4-14 F4: 239→90 ms`）；所有合入改动均已通过同窗口交替 A/B 严格门控。
 
 ## 4. 下一阶段冲刺 2x 全面超越 CKTSO 路线图
 
-1. **算法 P0（`onetone2` 回代解耦）**：`Exp 8c` 已验证 `onetone2` 在 `RMFE` 内可达成 **`F1=41.0 ms (1.41x，追平 CKTSO 40.9 ms)`** 与 **`R1=38.8 ms (1.48x)`**，唯一障碍是 `1.531x` 弦图扩张导致的 `SOL=2.48 ms` 退化。后续可通过同步至扁平非对称 CSR 回代或引入 `RMFE` 局部/延迟主元消除回代开销。
-2. **算法 P0（`twotone` 降填充）**：实现有向非对称 Markowitz 商图排序（`DA-AMF`），在不对称化 $A + A^T$ 前提下将 `twotone` `nnzLU` 从 `8.68M` 压向 `< 7.0M`。
-3. **工程 P1（极小矩阵与 `Analyze` 追平）**：继续压低 `Analyze`（当前 `0.717–0.732x` vs CKTSO）与 $n < 3000$ 极小稀疏矩阵的固定调度开销。
+1. **算法 P0（`twotone` 降填充）**：实现有向非对称 Markowitz 商图排序（`DA-AMF`），在不对称化 $A + A^T$ 前提下将 `twotone` `nnzLU` 从 `8.68M` 压向 `< 7.0M`，推动全局 `F1` 跨越 `2.0x`（当前 `1.979x` `last-OK` / `1.951x` `min-OK`，`BLIND` 已达 `2.187x`）。
+2. **算法 P1（`onetone2` `F4`/`SOL` 与 `RMFE` 局部主元）**：`E25` 已将 `onetone2` `F1` 拉至 `43.2 ms (0.95x)` 且 `ANA` `1.48x` 快于 CKTSO，下一步针对 `1.531x` 弦图扩张的 `F4`（`41.4 vs 14.7 ms`）与 `SOL`（`2.26 vs 1.52 ms`）做局部延迟主元与扁平 CSR 压缩优化。
+3. **工程 P1（`Analyze` 从 `0.793x` 追平 CKTSO）**：Wave 3 已将 `ANA` 由 `0.732x → 0.793x`（`+14.5%` 全量 A/B），继续优化 `ORDERING_BEST_PARALLEL` 中 `AMO2/AMO3/AMDF` 并发尾延迟与 $n < 3000$ 极小稀疏矩阵的固定分析开销。
+

@@ -440,6 +440,7 @@ void nics_reset_factors(NicsLUContext *ctx)
     nics_free_supernodes(ctx);
     ctx->use_flat_lu = 0;
     ctx->has_sym_deps = 0;
+    ctx->sym_lu_exact_sym = 0;
     ctx->factor_mem_bytes = 0;
     ctx->det_valid = 0;
     ctx->cond_buf_valid = 0;
@@ -1003,6 +1004,7 @@ int nics_symbolic_lu_static(NicsLUContext *ctx)
     if (max_entries > 40000000ULL) max_entries = 40000000ULL;
 
     ctx->has_sym_lu = 0;
+    ctx->sym_lu_exact_sym = 0;
     if (n == 0) return NICS_OK;
 
     /* Initial estimate from predicted NNZ (stat[4]) or 4*nnz */
@@ -1266,6 +1268,7 @@ int nics_symbolic_lu_static(NicsLUContext *ctx)
                     }
                     free(lo_deg);
                     free(hi_deg);
+                    ctx->sym_lu_exact_sym = 1;
                     goto SYM_LU_COMMIT;
                 }
                 }
@@ -1484,6 +1487,10 @@ SYM_LU_COMMIT:
         nics_td_build(ctx);
         if (!ctx->tail_dense_valid)
             nics_et_build(ctx);
+    }
+    else if (ctx->mf_is_ext && nics_mf_real_ext_is_flat(ctx))
+    {
+        nics_et_build(ctx);
     }
     nics_btf_update_f_steps(ctx);
 

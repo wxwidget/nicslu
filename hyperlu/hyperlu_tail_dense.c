@@ -1163,7 +1163,7 @@ static inline double td_dot_pd(const double * __restrict a, const double * __res
     _uint_t c = 0;
     double sum = 0.0;
 #ifdef NICS_TD_CAN_AVX512
-    if (len >= 16U && td_use_avx512f())
+    if (len >= 128U && td_use_avx512f())
         return td_dot_avx512(a, b, len);
 #endif
 #ifdef NICS_TD_CAN_AVX2
@@ -1181,6 +1181,43 @@ static inline double td_dot_pd(const double * __restrict a, const double * __res
 #endif
     for (; c < len; ++c) sum += a[c] * b[c];
     return sum;
+}
+
+static inline void td_dot4(
+    const double * __restrict p0, const double * __restrict p1,
+    const double * __restrict p2, const double * __restrict p3,
+    const double * __restrict y, _uint_t len,
+    double *d0, double *d1, double *d2, double *d3)
+{
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    _uint_t c = 0;
+#ifdef NICS_TD_CAN_AVX2
+    if (len >= 4U)
+    {
+        __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
+        __m256d a2 = _mm256_setzero_pd(), a3 = _mm256_setzero_pd();
+        for (; c + 3U < len; c += 4U)
+        {
+            __m256d yv = _mm256_loadu_pd(y + c);
+            a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p0 + c), yv, a0);
+            a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p1 + c), yv, a1);
+            a2 = _mm256_fmadd_pd(_mm256_loadu_pd(p2 + c), yv, a2);
+            a3 = _mm256_fmadd_pd(_mm256_loadu_pd(p3 + c), yv, a3);
+        }
+        double t[4];
+        _mm256_storeu_pd(t, a0); s0 = (t[0] + t[1]) + (t[2] + t[3]);
+        _mm256_storeu_pd(t, a1); s1 = (t[0] + t[1]) + (t[2] + t[3]);
+        _mm256_storeu_pd(t, a2); s2 = (t[0] + t[1]) + (t[2] + t[3]);
+        _mm256_storeu_pd(t, a3); s3 = (t[0] + t[1]) + (t[2] + t[3]);
+    }
+#endif
+    for (; c < len; ++c)
+    {
+        double yv = y[c];
+        s0 += p0[c] * yv; s1 += p1[c] * yv;
+        s2 += p2[c] * yv; s3 += p3[c] * yv;
+    }
+    *d0 = s0; *d1 = s1; *d2 = s2; *d3 = s3;
 }
 
 /* Dense triangular forward/backward solve on K x K matrix S */
@@ -1224,12 +1261,14 @@ int nics_td_solve(NicsLUContext *ctx, const _double_t *b, _double_t *x)
         y[k] = sum;
     }
 
-    /* 3. Update y_2 = b_2 - L_21 y_1 (only entries with j < s0) */
+    /* 3. Update y_2 = b_2 - L_21 y_1 (only entries with j < s0, 4x unrolled) */
     for (_uint_t r = 0; r < K; ++r)
     {
         _uint_t k = s0 + r;
         _uint_t p = l_ap[k], pe = l_ap[k + 1];
         double sum = y2[r];
+        for (; p + 3U < pe && l_ai[p + 3U] < s0; p += 4U)
+            sum -= l_ax[p] * y[l_ai[p]] + l_ax[p+1] * y[l_ai[p+1]] + l_ax[p+2] * y[l_ai[p+2]] + l_ax[p+3] * y[l_ai[p+3]];
         for (; p < pe && l_ai[p] < s0; ++p)
             sum -= l_ax[p] * y[l_ai[p]];
         y2[r] = sum;
@@ -1242,15 +1281,59 @@ int nics_td_solve(NicsLUContext *ctx, const _double_t *b, _double_t *x)
         if (pr != r) { double tmp = y2[r]; y2[r] = y2[pr]; y2[pr] = tmp; }
     }
 
-    /* 5. Dense forward solve L_22 y_2 = y_2 (unit lower triangular in S) */
-    for (_uint_t r = 1; r < K; ++r)
-        y2[r] -= td_dot_pd(S + (size_t)r * ld, y2, r);
-
-    /* 6. Dense backward solve U_22 y_2 = y_2 (upper triangular in S) */
-    for (_uint_t r = K; r > 0; )
+    /* 5. Dense forward solve L_22 y_2 = y_2 (4-row blocked AVX-512F/AVX2+FMA) */
     {
-        --r;
-        y2[r] = (y2[r] - td_dot_pd(S + (size_t)r * ld + r + 1, y2 + r + 1, K - r - 1)) * sdinv[r];
+        _uint_t r = 0;
+        for (; r + 3U < K; r += 4U)
+        {
+            const double * __restrict sr0 = S + (size_t)r * ld;
+            const double * __restrict sr1 = sr0 + ld;
+            const double * __restrict sr2 = sr1 + ld;
+            const double * __restrict sr3 = sr2 + ld;
+            if (r > 0)
+            {
+                double d0, d1, d2, d3;
+                td_dot4(sr0, sr1, sr2, sr3, y2, r, &d0, &d1, &d2, &d3);
+                y2[r] -= d0; y2[r + 1] -= d1; y2[r + 2] -= d2; y2[r + 3] -= d3;
+            }
+            double y0 = y2[r];
+            double y1 = y2[r + 1] - sr1[r] * y0;
+            double y2v = y2[r + 2] - sr2[r] * y0 - sr2[r + 1] * y1;
+            double y3 = y2[r + 3] - sr3[r] * y0 - sr3[r + 1] * y1 - sr3[r + 2] * y2v;
+            y2[r + 1] = y1; y2[r + 2] = y2v; y2[r + 3] = y3;
+        }
+        for (; r < K; ++r)
+            y2[r] -= td_dot_pd(S + (size_t)r * ld, y2, r);
+    }
+
+    /* 6. Dense backward solve U_22 y_2 = y_2 (4-row blocked AVX-512F/AVX2+FMA) */
+    {
+        _uint_t r = K;
+        while (r >= 4U)
+        {
+            r -= 4U;
+            const double * __restrict sr0 = S + (size_t)r * ld;
+            const double * __restrict sr1 = sr0 + ld;
+            const double * __restrict sr2 = sr1 + ld;
+            const double * __restrict sr3 = sr2 + ld;
+            _uint_t c0 = r + 4U, len = K - c0;
+            if (len > 0)
+            {
+                double d0, d1, d2, d3;
+                td_dot4(sr0 + c0, sr1 + c0, sr2 + c0, sr3 + c0, y2 + c0, len, &d0, &d1, &d2, &d3);
+                y2[r] -= d0; y2[r + 1] -= d1; y2[r + 2] -= d2; y2[r + 3] -= d3;
+            }
+            double y3 = y2[r + 3] * sdinv[r + 3];
+            double y2v = (y2[r + 2] - sr2[r + 3] * y3) * sdinv[r + 2];
+            double y1 = (y2[r + 1] - sr1[r + 2] * y2v - sr1[r + 3] * y3) * sdinv[r + 1];
+            double y0 = (y2[r] - sr0[r + 1] * y1 - sr0[r + 2] * y2v - sr0[r + 3] * y3) * sdinv[r];
+            y2[r] = y0; y2[r + 1] = y1; y2[r + 2] = y2v; y2[r + 3] = y3;
+        }
+        while (r > 0)
+        {
+            --r;
+            y2[r] = (y2[r] - td_dot_pd(S + (size_t)r * ld + r + 1, y2 + r + 1, K - r - 1)) * sdinv[r];
+        }
     }
 
     /* 7. Sparse backward solve U_11 y_1 = z_1 - U_12 y_2 on [0..s0) */
