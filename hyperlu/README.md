@@ -143,3 +143,28 @@ NicsLU_Factorize(solver, ax, 4);
 NicsLU_Solve(solver, b, x);
 NicsLU_Free(solver);
 ```
+
+## Third-Party Solver Comparisons (HYLU & SubtreeLU)
+
+HyperLU's benchmark suite includes optional harnesses for **HYLU** and **SubtreeLU** (third-party binaries are **not** redistributed in this repository; fetch them via `download_baselines.sh` and review each project's license):
+
+```bash
+cd hyperlu/benchmarks
+./download_baselines.sh third_party
+make bench_hylu bench_subtreelu SUBTREELU_DIR=third_party/SubtreeLU
+export HYLU_LIB=$PWD/third_party/hylu/centos7_x64_mkl/libhylu.so
+export HYLU_C_LIB=$PWD/third_party/hylu/centos7_x64_mkl/libhylu_c.so
+./bench_hylu HYLU data/dev.list
+./bench_subtreelu SUBTREELU data/dev.list
+```
+
+Pre-recorded 51-matrix comparison CSVs live under `hyperlu/benchmarks/baselines/{hylu,subtreelu}_{dev,heldout,blind}.csv`.
+
+### References
+- **HYLU**: X. Chen, *Hybrid Parallel Sparse LU Factorization*, arXiv:2509.07690 (https://github.com/chenxm1986/hylu).
+- **SubtreeLU**: J. Cheng, Y. Zhang, W. Yu, *SubtreeLU: A Parallel Sparse LU Factorization Solver*, ICCAD 2025 (https://github.com/THU-numbda/SubtreeLU).
+- **CKTSO**: IEEE TCAD 2025.
+- **NICSLU**: X. Chen, Y. Wang, H. Yang, IEEE TCAD 2013.
+- **EScheduler**: X. Chen et al., IEEE TCAS-II 2011.
+- **SuperLU_DIST**: X. S. Li & J. W. Demmel, ACM TOMS 2003.
+- **MC64**: I. S. Duff & J. Koster, SIAM J. Matrix Anal. Appl. 2001.

@@ -4,8 +4,11 @@ INC_DIR  = ../../nicslu202110/include
 DATA_DIR = data
 BASE_DIR = baselines
 TMO      ?= 30
+TP_DIR   ?= third_party
+HYLU_DIR ?= $(TP_DIR)/hylu
+SUBTREELU_DIR ?= $(TP_DIR)/SubtreeLU
 
-.PHONY: all download bench eval-dev eval-heldout eval-blind clean
+.PHONY: all download download-baselines bench bench-extra eval-dev eval-heldout eval-blind clean
 
 all: bench
 
@@ -22,6 +25,19 @@ bench_nicslu: bench_nicslu.c mm_loader.h
 
 bench_cktso: bench_cktso.c mm_loader.h
 	$(CC) -O3 $< -o $@ -ldl -lm
+
+# Optional third-party comparison targets (fetched by download_baselines.sh)
+bench-extra: bench_hylu bench_subtreelu
+
+bench_hylu: bench_hylu.c mm_loader.h
+	$(CC) -O3 -Wall -Wextra $< -o $@ -ldl -lm
+
+bench_subtreelu: bench_subtreelu.cpp mm_loader.h
+	$(CXX) -std=c++17 -O3 -Wall -Wextra -I$(SUBTREELU_DIR)/include $< -o $@ \
+		-L$(SUBTREELU_DIR)/lib -lsubtree_lu -lpthread -Wl,-rpath,$(abspath $(SUBTREELU_DIR))/lib
+
+download-baselines:
+	./download_baselines.sh $(TP_DIR)
 
 bench_scaling: bench_scaling.c mm_loader.h $(LIB_DIR)/build/libhyperlu.a
 	$(CC) -O3 -I$(INC_DIR) $< $(LIB_DIR)/build/libhyperlu.a -o $@ -pthread -lm
@@ -72,4 +88,4 @@ eval-scaling: bench_scaling
 	python3 eval_scaling.py $(DATA_DIR)/scaling_dev.csv
 
 clean:
-	rm -f bench_hyperlu bench_suitesparse bench_nicslu bench_cktso bench_scaling
+	rm -f bench_hyperlu bench_suitesparse bench_nicslu bench_cktso bench_scaling bench_hylu bench_subtreelu

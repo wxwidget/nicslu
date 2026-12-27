@@ -651,8 +651,8 @@ int NicsLU_Analyze(
             static const int cand_large_nd[4] = {
                 NICS_ORD_ND, ORDERING_AMO2, ORDERING_AMO3, ORDERING_AMDF
             };
-            static const int cand_large_amd[4] = {
-                ORDERING_AMO2, ORDERING_AMO3, ORDERING_AMDF, ORDERING_AMD
+            static const int cand_large_amd[3] = {
+                ORDERING_AMO2, ORDERING_AMO3, ORDERING_AMDF
             };
             NicsOrderCand cands[7];
             int use_nd = 0;
@@ -675,7 +675,7 @@ int NicsLU_Analyze(
             if (ord_mode == ORDERING_BEST_PARALLEL && n >= 20000)
             {
                 const int *src = use_nd ? cand_large_nd : cand_large_amd;
-                n_cands = 4;
+                n_cands = use_nd ? 4 : 3;
                 for (c = 0; c < n_cands; ++c) cands[c].method = src[c];
             }
             else

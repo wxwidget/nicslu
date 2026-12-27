@@ -81,13 +81,15 @@ def main():
                         names.append(nm)
                         seen.add(nm)
 
-    avail = [s for s in ("KLU", "UMFPACK", "NICSLU_202110", "CKTSO")
+    avail = [s for s in ("KLU", "UMFPACK", "NICSLU_202110", "CKTSO", "HYLU", "SUBTREELU")
              if any((s, nm) in D for nm in names)]
+    mt_solvers = ("NICSLU_202110", "CKTSO", "HYLU", "SUBTREELU")
 
     print(f"=== {args.title} ({len(names)} SuiteSparse matrices) ===")
     print(f"Baselines detected: {', '.join(avail)}")
-    print(f"{'Matrix':14s} {'Cat':10s} {'Diff':4s} {'C':1s} | {'HyperLU F1/F4/R4/Sol (ms)':26s} | {'KLU F1/Sol':15s} | {'UMF F1/Sol':15s} | {'O_2021 F4':9s} | {'CKTSO F4':9s} | {'Res(H)':7s}")
-    print("-" * 124)
+    hdr = f"{'Matrix':14s} {'Cat':10s} {'Diff':4s} {'C':1s} | {'HyperLU F1/F4/R4/Sol (ms)':26s} | {'KLU F1/Sol':13s} | {'UMF F1/Sol':13s} | {'O_2021 F4':9s} | {'CKTSO F4':8s} | {'HYLU F4':8s} | {'SubLU F4':8s} | {'Res(H)':7s}"
+    print(hdr)
+    print("-" * len(hdr))
 
     def fv(d, idx, dec=2):
         if not d or d["vals"][idx] <= 0:
@@ -103,20 +105,28 @@ def main():
         umf = D.get(("UMFPACK", nm))
         orig = D.get(("NICSLU_202110", nm))
         ckt = D.get(("CKTSO", nm))
+        hyl = D.get(("HYLU", nm))
+        sub = D.get(("SUBTREELU", nm))
         h_str = f"{fv(h,1)}/{fv(h,3)}/{fv(h,4)}/{fv(h,5,2)}"
         k_str = f"{fv(klu,1)}/{fv(klu,5,2)}" if klu else "-"
         u_str = f"{fv(umf,1)}/{fv(umf,5,2)}" if umf else "-"
         o_str = fv(orig, 3) if orig else "-"
         c_str = fv(ckt, 3) if ckt else "-"
+        y_str = fv(hyl, 3) if hyl else "-"
+        s_str = fv(sub, 3) if sub else "-"
         res_s = "ERR" if h["relres"] > 1e8 else f"{h['relres']:.0e}"
-        print(f"{nm:14s} {h['cat']:10s} {h['diff'][:4]:4s} {'Z' if h['is_c'] else 'R'} | {h_str:26s} | {k_str:15s} | {u_str:15s} | {o_str:9s} | {c_str:9s} | {res_s:7s}")
+        print(f"{nm:14s} {h['cat']:10s} {h['diff'][:4]:4s} {'Z' if h['is_c'] else 'R'} | {h_str:26s} | {k_str:13s} | {u_str:13s} | {o_str:9s} | {c_str:8s} | {y_str:8s} | {s_str:8s} | {res_s:7s}")
 
     print("\nSUMMARY (Geometric Mean Speedup > 1.0x means HyperLU is FASTER):")
     for base in avail:
-        idx_f = 3 if base in ("NICSLU_202110", "CKTSO") else 1
-        idx_r = 4 if base in ("NICSLU_202110", "CKTSO") else 2
+        idx_f = 3 if base in mt_solvers else 1
+        idx_r = 4 if base in mt_solvers else 2
+        ana_sp = gm([D[(base, nm)]["vals"][0] / D[("HyperLU", nm)]["vals"][0]
+                     for nm in names if (base, nm) in D and D[(base, nm)]["vals"][0] > 0 and D[("HyperLU", nm)]["vals"][0] > 0])
         f1_sp = gm([D[(base, nm)]["vals"][1] / D[("HyperLU", nm)]["vals"][1]
                     for nm in names if (base, nm) in D and D[(base, nm)]["vals"][1] > 0 and D[("HyperLU", nm)]["vals"][1] > 0])
+        r1_sp = gm([D[(base, nm)]["vals"][2] / D[("HyperLU", nm)]["vals"][2]
+                    for nm in names if (base, nm) in D and D[(base, nm)]["vals"][2] > 0 and D[("HyperLU", nm)]["vals"][2] > 0])
         f4_sp = gm([D[(base, nm)]["vals"][idx_f] / D[("HyperLU", nm)]["vals"][3]
                     for nm in names if (base, nm) in D and D[(base, nm)]["vals"][idx_f] > 0 and D[("HyperLU", nm)]["vals"][3] > 0])
         r4_sp = gm([D[(base, nm)]["vals"][idx_r] / D[("HyperLU", nm)]["vals"][4]
@@ -125,7 +135,7 @@ def main():
                      for nm in names if (base, nm) in D and D[(base, nm)]["vals"][5] > 0 and D[("HyperLU", nm)]["vals"][5] > 0])
         ok_b = sum(1 for nm in names if (base, nm) in D and D[(base, nm)]["status"] == "OK" and D[(base, nm)]["relres"] < 1e-8)
         ok_h = sum(1 for nm in names if D[("HyperLU", nm)]["status"] == "OK" and D[("HyperLU", nm)]["relres"] < 1e-8)
-        print(f"  vs {base:12s}: F1={f1_sp:5.2f}x | F4={f4_sp:5.2f}x | R4={r4_sp:5.2f}x | Sol={sol_sp:5.2f}x | Pass: HyperLU {ok_h}/{len(names)} vs {base} {ok_b}/{len(names)}")
+        print(f"  vs {base:14s}: ANA={ana_sp:5.2f}x | F1={f1_sp:5.2f}x | R1={r1_sp:5.2f}x | F4={f4_sp:5.2f}x | R4={r4_sp:5.2f}x | Sol={sol_sp:5.2f}x | Pass: HyperLU {ok_h}/{len(names)} vs {base} {ok_b}/{len(names)}")
 
 
 if __name__ == "__main__":

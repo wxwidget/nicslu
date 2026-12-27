@@ -321,3 +321,41 @@
 2. **算法 P1（`onetone2` `F4`/`SOL` 与 `RMFE` 局部主元）**：`E25` 已将 `onetone2` `F1` 拉至 `43.2 ms (0.95x)` 且 `ANA` `1.48x` 快于 CKTSO，下一步针对 `1.531x` 弦图扩张的 `F4`（`41.4 vs 14.7 ms`）与 `SOL`（`2.26 vs 1.52 ms`）做局部延迟主元与扁平 CSR 压缩优化。
 3. **工程 P1（`Analyze` 从 `0.793x` 追平 CKTSO）**：Wave 3 已将 `ANA` 由 `0.732x → 0.793x`（`+14.5%` 全量 A/B），继续优化 `ORDERING_BEST_PARALLEL` 中 `AMO2/AMO3/AMDF` 并发尾延迟与 $n < 3000$ 极小稀疏矩阵的固定分析开销。
 
+
+---
+
+## Wave 4：HYLU / SubtreeLU 基准接入与启发式优化（`ad838c3` 之后）
+
+### 新增外部基准（不随仓库分发第三方二进制）
+- **HYLU**（X. Chen, *arXiv:2509.07690*）：`hyperlu/benchmarks/bench_hylu.c`（`dlopen` 加载，默认采用 `centos7_x64_mkl/libhylu{,_c}.so`，smoke 对比 OpenBLAS 在 `twotone`/`wang4`/`qc2534` 全面更快）；映射：`ANA`=4T `repeat=false`，`F1/F4`=`repeat=false`，`R1/R4`=`repeat=true`（HYLU 无独立 refactorize 接口），`SOL`=4T `repeat=true`（含自动迭代精化）。
+- **SubtreeLU**（J. Cheng, Y. Zhang, W. Yu, *ICCAD 2025*）：`hyperlu/benchmarks/bench_subtreelu.cpp`（C++17 链接 `libsubtree_lu.so`，默认 `I_PIVTOL=1000`）；仅支持实矩阵，复矩阵记 `FAIL`。
+- 获取脚本：`hyperlu/benchmarks/download_baselines.sh`；`eval_compare.py` 已扩展支持 `HYLU`、`SUBTREELU` 并增加 `ANA`/`R1` 几何平均统计。
+- 基线结果已保存至 `hyperlu/benchmarks/baselines/{hylu,subtreelu}_{dev,heldout,blind}.csv`。
+
+### E29. `ORDERING_BEST_PARALLEL` 大图非 ND 候选剪枝（`W4-2b`，**已合入**）
+- **位置**：`hyperlu/hyperlu_api.c`（`cand_large_amd`）。
+- **改动**：对 `n >= 20000` 且 `!use_nd` 的矩阵，将候选集从 `{AMO2, AMO3, AMDF, AMD}` 精简为 `{AMO2, AMO3, AMDF}`（51 阵统计显示 `AMD` 在 `n >= 20000` 下 **0 次胜出**），保持临时线程池创建阈值 `n >= 256` 不变。
+- **5 轮交替 A/B**（7 个大图，`ab_w4_2b.csv`）：**`ANA=1.053x`**（`scircuit 1.225x`、`twotone 1.154x`、`onetone2 1.131x`），`F1=0.995x R1=0.997x F4=1.015x R4=0.989x SOL=1.010x`；`OK 7/7`，`nnz_diffs=0`，`max_res=1.790e-11`。
+
+### 负收益记录（已回滚）
+### N22. `cmf_run_spine_range` 列并行融合 `ZLASWP+ZTRSM+U-stab+ZGEMM`（`W4-1`，**已回滚**）
+- 尝试将 `hyperlu_mf_complex.c` 中 spine 面板从 3 屏障减为 2 屏障，并按 8 对齐列块并行执行 `ZGEMM`。
+- **5 轮 A/B**（6 个大中复阵）：`ANA=0.986x F1=1.000x R1=1.005x F4=0.980x R4=0.987x SOL=1.001x`（`conf5_0-4x4-14 F4=0.889x, R4=0.909x`）。原因：将 `ZGEMM` 从行切分改为列切分后，`ncol` 相对 `nrow` 较小时破坏 `A`/`C` L1/L2 局部性并导致 AVX-512F 窄列块清理退化。已回滚。
+
+### N23. `ORDERING_BEST_PARALLEL` 临时线程创建阈值 `n >= 256 → 1024`（`W4-2a`，**已回滚**）
+- **5 轮 A/B**（12 阵）：`685_bus ANA=0.597x`、`young4c ANA=0.607x`、`494_bus ANA=0.816x`（全量 `ANA=0.924x`）。原因：即使 `n = 500..900`，串行跑 6 个排序候选也慢于创建 3 个临时线程。已恢复至 `n >= 256`。
+
+### Wave 4 全 6 基线汇总（51 矩阵，`eval_compare.py`，**HyperLU 51/51 OK，max_res=1.790e-11**）
+
+| 对比基线 | `ANA` | `F1` | `R1` | `F4` | `R4` | `SOL` | 通过率（HyperLU vs 基线） |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **KLU** | `0.15x` | **`5.50x`** | `2.97x` | **`6.86x`** | `3.71x` | **`1.66x`** | **51/51** vs 39/51 |
+| **UMFPACK** | `0.20x` | **`9.87x`** | `—` | **`12.85x`** | `—` | **`8.87x`** | **51/51** vs 46/51 |
+| **NICSLU_202110** | `0.64x` | **`2.19x`** | `1.89x` | **`2.27x`** | `1.24x` | **`1.36x`** | **51/51** vs 46/51 |
+| **CKTSO** | `0.73x` | **`1.90x`** | `1.59x` | **`1.17x`** | `1.02x` | **`1.10x`** | **51/51** vs 46/51 |
+| **HYLU (MKL)** | `0.62x` | **`1.31x`** | `1.20x` | **`1.81x`** | `1.23x` | **`2.60x`** | **51/51** vs 50/51 (`rim`) |
+| **SubtreeLU** | **`1.89x`** | **`3.83x`** | `2.43x` | **`10.21x`** | `3.39x` | **`3.09x`** | **51/51** vs 39/51 (`poisson3Db` TIMEOUT, `rim` FAIL, 10 复阵不支持) |
+
+### HYLU / SubtreeLU 差距分析与后续方向
+- **填充差距**（`nnzLU` HyperLU vs HYLU）：`poisson3Db 63.8M vs 55.6M (+15%)`、`wang3 8.40M vs 7.60M (+11%)`、`wang4 9.01M vs 7.61M (+18%)`、`nasasrb 24.4M vs 20.5M (+19%)`、`crystm03 7.64M vs 6.35M (+20%)`、`onetone2 1.19M vs 1.09M (+9%)`。改善 `ND`/排序质量将直接推动全局 `F1` 跨越 `2.0x CKTSO`。
+- **关键算例**：HYLU 在 3D PDE/EM/CFD 超节点友好矩阵（`poisson3Db F4 1358 vs 2213ms`、`wang3 194 vs 247ms`、`waveguide3D 105 vs 136ms`、`apache1 406 vs 503ms`、`mplate 145 vs 240ms`）和 `ANA`（`0.62x`）占优；HyperLU 在电路矩阵（`twotone F4 520 vs 2864ms`）及 `SOL`（`2.60x`）全面领先 HYLU。

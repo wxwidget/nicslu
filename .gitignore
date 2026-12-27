@@ -16,3 +16,6 @@ hyperlu/benchmarks/data/
 .DS_Store
 __pycache__/
 *.pyc
+hyperlu/benchmarks/bench_hylu
+hyperlu/benchmarks/bench_subtreelu
+hyperlu/benchmarks/third_party/
