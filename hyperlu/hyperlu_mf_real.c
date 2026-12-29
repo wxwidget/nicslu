@@ -51,6 +51,7 @@ typedef struct NicsMFSN
     double *U;          /* bs * m_ld  row-major */
     double *L;          /* m  * bs_ld row-major */
     double *spine_cb;   /* allocated ONLY for spine nodes (cb_ld = m_ld) */
+    size_t  spine_cb_off;
     int     is_spine;
     int     subtree_id; /* >= 0 if inside a coarse leaf subtree */
     double  self_flops;
@@ -64,6 +65,7 @@ typedef struct NicsMFPlan
     _uint_t *r2s;
     NicsMFSN *sns;
     _uint_t *children;
+    size_t  *ch_sp_buf;
     _uint_t *cols_pool;
     _uint_t *rel_pool;
     NicsMFScat *scat_pool;
@@ -80,6 +82,9 @@ typedef struct NicsMFPlan
 
     /* Max CB stack depth needed per worker subtree */
     size_t   max_sub_cb;
+    size_t   max_full_cb;
+    size_t   sub_cb_tot;
+    size_t   spine_pool_req;
     size_t   max_front_d;
 
     /* Dynamic execution state (reused across calls) */
@@ -647,6 +652,7 @@ void nics_mf_free(NicsLUContext *ctx)
     free(p->r2s);
     free(p->sns);
     free(p->children);
+    free(p->ch_sp_buf);
     free(p->cols_pool);
     free(p->rel_pool);
     free(p->scat_pool);
@@ -698,133 +704,13 @@ static void mf_tag_sub(NicsMFPlan *p, _uint_t s, int sid)
         mf_tag_sub(p, p->children[p->sns[s].ch_off + ci], sid);
 }
 
-int nics_mf_build(NicsLUContext *ctx)
+static int mf_build_finish(NicsLUContext *ctx, NicsMFPlan *p)
 {
-    _uint_t n = ctx->n, k, j, s, s0;
-    _uint_t *lc_cnt = NULL, *lc_ap = NULL, *lc_ai = NULL, *cur = NULL;
-    _uint_t *r2s = NULL, *ch_cnt = NULL, *pos_map = NULL, *sc_cnt = NULL, *sc_off = NULL;
+    _uint_t n = ctx->n, k, s;
+    _uint_t *ch_cnt = NULL, *pos_map = NULL, *sc_cnt = NULL, *sc_off = NULL;
     _uint_t *b_r = NULL, *b_c = NULL;
     int *en_head = NULL, *en_next = NULL;
-    NicsMFSN *sns = NULL;
-    NicsMFPlan *p = NULL;
-    size_t lnz, bnz;
-
-    nics_mf_free(ctx);
-
-    /* Eligibility guards: real, flat CSR LU, no BTF border, no custom scaling/perturbation */
-    if (ctx->is_complex || !ctx->use_flat_lu || ctx->btf_active || n < 512)
-        return NICS_OK;
-    if (ctx->stat[3] > 0.0 && ctx->stat[3] < 1.5e7)
-        return NICS_OK;
-    if (ctx->stat[3] > 0.0 && ctx->stat[4] > 0.0 && (ctx->stat[3] / ctx->stat[4]) < 30.0)
-        return NICS_OK;
-    if (ctx->has_static_scale || ctx->cfg[12] != 0.0 || ctx->cfg[18] > 0.0)
-        return NICS_OK;
-    if (!ctx->b_step || !ctx->b_map || !ctx->b_ap)
-        return NICS_OK;
-
-    /* 1. Build CSC of L (off-diagonal) & verify exact structural symmetry U == L^T */
-    if (!ctx->sym_lu_exact_sym)
-    {
-        lc_cnt = (_uint_t *)calloc((size_t)n, sizeof(_uint_t));
-        lc_ap  = (_uint_t *)malloc(((size_t)n + 1) * sizeof(_uint_t));
-        cur    = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-        if (!lc_cnt || !lc_ap || !cur) goto FAIL;
-
-        for (k = 0; k < n; ++k)
-            for (j = ctx->lu_l_ap[k]; j < ctx->lu_l_ap[k + 1]; ++j)
-                lc_cnt[ctx->lu_l_ai[j]]++;
-        lc_ap[0] = 0;
-        for (j = 0; j < n; ++j) lc_ap[j + 1] = lc_ap[j] + lc_cnt[j];
-        lnz = (size_t)lc_ap[n];
-        lc_ai = (_uint_t *)malloc((lnz ? lnz : 1) * sizeof(_uint_t));
-        if (!lc_ai) goto FAIL;
-        memcpy(cur, lc_ap, (size_t)n * sizeof(_uint_t));
-        for (k = 0; k < n; ++k)
-            for (j = ctx->lu_l_ap[k]; j < ctx->lu_l_ap[k + 1]; ++j)
-                lc_ai[cur[ctx->lu_l_ai[j]]++] = k;
-
-        /* Verify strict symmetry (L row/col matches U row/col in ascending order) */
-        for (j = 0; j < n; ++j)
-        {
-            _uint_t ul = ctx->lu_u_ap[j + 1] - ctx->lu_u_ap[j] - 1;
-            _uint_t ll = lc_ap[j + 1] - lc_ap[j];
-            _uint_t us = ctx->lu_u_ap[j] + 1;
-            _uint_t ls = lc_ap[j];
-            _uint_t q;
-            if (ul != ll) goto FAIL;
-            for (q = 0; q < ul; ++q)
-                if (ctx->lu_u_ai[us + q] != lc_ai[ls + q]) goto FAIL;
-        }
-    }
-
-    /* 2. Partition [0..n) into exact symmetric supernodes (min_bs = 1) */
-    p = (NicsMFPlan *)calloc(1, sizeof(NicsMFPlan));
-    r2s = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-    sns = (NicsMFSN *)calloc((size_t)n, sizeof(NicsMFSN));
-    if (!p || !r2s || !sns) goto FAIL;
-    p->n = n;
-
-    {
-        _uint_t nsn = 0;
-        size_t tot_cols = 0;
-        s0 = 0;
-        while (s0 < n)
-        {
-            _uint_t s1 = s0 + 1;
-            while (s1 < n)
-            {
-                _uint_t us0 = ctx->lu_u_ap[s1 - 1], ue0 = ctx->lu_u_ap[s1], ul0 = ue0 - us0;
-                _uint_t us1 = ctx->lu_u_ap[s1],     ue1 = ctx->lu_u_ap[s1 + 1], ul1 = ue1 - us1;
-                _uint_t q;
-                int ok = (ul0 == ul1 + 1) && (ul1 >= 1) && (ctx->lu_u_ai[us0 + 1] == s1);
-                if (ok)
-                {
-                    for (q = 0; q < ul1; ++q)
-                        if (ctx->lu_u_ai[us0 + 1 + q] != ctx->lu_u_ai[us1 + q]) { ok = 0; break; }
-                }
-                if (ok) s1++; else break;
-            }
-            {
-                NicsMFSN *sn = &sns[nsn];
-                _uint_t last = s1 - 1;
-                sn->s0 = s0;
-                sn->bs = s1 - s0;
-                sn->m  = ctx->lu_u_ap[last + 1] - ctx->lu_u_ap[last] - 1;
-                sn->bs_ld = (sn->bs >= 4U) ? ((sn->bs + 3U) & ~3U) : sn->bs;
-                sn->m_ld  = (sn->m  >= 4U) ? ((sn->m  + 3U) & ~3U) : sn->m;
-                sn->subtree_id = -1;
-                tot_cols += sn->m;
-                for (k = s0; k < s1; ++k) r2s[k] = nsn;
-                nsn++;
-                s0 = s1;
-            }
-        }
-        p->nsn = nsn;
-        p->r2s = r2s;
-        p->sns = sns;
-        r2s = NULL; sns = NULL;
-
-        /* Copy trailing column lists into one flat pool */
-        p->cols_pool = (_uint_t *)malloc((tot_cols ? tot_cols : 1) * sizeof(_uint_t));
-        p->rel_pool  = (_uint_t *)malloc((tot_cols ? tot_cols : 1) * sizeof(_uint_t));
-        if (!p->cols_pool || !p->rel_pool) goto FAIL;
-        {
-            size_t coff = 0;
-            for (s = 0; s < p->nsn; ++s)
-            {
-                NicsMFSN *sn = &p->sns[s];
-                _uint_t last = sn->s0 + sn->bs - 1;
-                if (sn->m > 0)
-                {
-                    sn->cols = p->cols_pool + coff;
-                    sn->rel  = p->rel_pool + coff;
-                    memcpy(sn->cols, ctx->lu_u_ai + ctx->lu_u_ap[last] + 1, (size_t)sn->m * sizeof(_uint_t));
-                    coff += sn->m;
-                }
-            }
-        }
-    }
+    size_t bnz;
 
     /* 3. Build supernodal elimination tree & child lists */
     ch_cnt = (_uint_t *)calloc((size_t)p->nsn, sizeof(_uint_t));
@@ -847,8 +733,9 @@ int nics_mf_build(NicsLUContext *ctx)
             tot_ch += ch_cnt[s];
             p->sns[s].nchild = 0;
         }
-        p->children = (_uint_t *)malloc((tot_ch ? tot_ch : 1) * sizeof(_uint_t));
-        if (!p->children) goto FAIL;
+        p->children  = (_uint_t *)malloc((tot_ch ? tot_ch : 1) * sizeof(_uint_t));
+        p->ch_sp_buf = (size_t *)malloc((tot_ch ? tot_ch : 1) * sizeof(size_t));
+        if (!p->children || !p->ch_sp_buf) goto FAIL;
         for (s = 0; s < p->nsn; ++s)
         {
             _uint_t par = p->sns[s].parent;
@@ -941,7 +828,7 @@ int nics_mf_build(NicsLUContext *ctx)
     /* 6. Compute flops & partition into coarse lock-free subtrees + root spine */
     {
         double tot_fl = 0.0, sub_thresh;
-        size_t lu_tot = 0, sp_tot = 0;
+        size_t lu_tot = 0;
         for (s = 0; s < p->nsn; ++s)
         {
             NicsMFSN *sn = &p->sns[s];
@@ -960,9 +847,6 @@ int nics_mf_build(NicsLUContext *ctx)
             lu_tot += (((size_t)sn->m  * sn->bs_ld + 3U) & ~3ULL);
         }
 
-        /* Mark spine: ONLY the top few root/separator supernodes whose subtrees dominate the matrix!
-         * Keeping n_spine small lets all independent 2D quadrants & 3D octants execute lock-free
-         * in parallel during Phase 1, then all 4 cores collaborate on the final root DGEMMs. */
         sub_thresh = tot_fl * 0.45;
         if (sub_thresh < 4.0e6) sub_thresh = 4.0e6;
         for (s = 0; s < p->nsn; ++s)
@@ -970,7 +854,6 @@ int nics_mf_build(NicsLUContext *ctx)
             if (p->sns[s].sub_flops >= sub_thresh || p->sns[s].self_flops >= 40.0e6)
                 mf_mark_spine(p, s);
         }
-        /* Always ensure top spine is in topological order (since s = 0..nsn-1 IS postorder!) */
         p->subtrees    = (_uint_t *)malloc((size_t)p->nsn * sizeof(_uint_t));
         p->spine_order = (_uint_t *)malloc((size_t)p->nsn * sizeof(_uint_t));
         if (!p->subtrees || !p->spine_order) goto FAIL;
@@ -982,7 +865,6 @@ int nics_mf_build(NicsLUContext *ctx)
             if (sn->is_spine)
             {
                 p->spine_order[p->n_spine++] = s;
-                sp_tot += (((size_t)sn->m * sn->m_ld + 3U) & ~3ULL);
             }
             else if (sn->parent == NICS_EMPTY || p->sns[sn->parent].is_spine)
             {
@@ -991,7 +873,6 @@ int nics_mf_build(NicsLUContext *ctx)
                 mf_tag_sub(p, s, sid);
             }
         }
-        /* Sort subtrees by descending sub_flops (LPT load balancing!) */
         for (s = 1; s < p->n_subtrees; ++s)
         {
             _uint_t key = p->subtrees[s];
@@ -1005,19 +886,14 @@ int nics_mf_build(NicsLUContext *ctx)
             p->subtrees[t] = key;
         }
 
-        /* Allocate single compact 32-byte aligned permanent LU pool + spine CB pool */
         {
-            void *plu = NULL, *psp = NULL;
-            size_t loff = 0, soff = 0;
+            void *plu = NULL;
+            size_t loff = 0;
+            size_t sub_cb_tot = 0, sp_peak = 0, sp_cur = 0, top = 0;
+            int lifo_ok = 1;
             if (posix_memalign(&plu, 32, (lu_tot ? lu_tot : 4) * sizeof(double)) != 0) goto FAIL;
             p->lu_pool = (double *)plu;
             p->lu_pool_sz = lu_tot;
-            if (sp_tot > 0)
-            {
-                if (posix_memalign(&psp, 32, sp_tot * sizeof(double)) != 0) goto FAIL;
-                p->spine_pool = (double *)psp;
-                p->spine_pool_sz = sp_tot;
-            }
             for (s = 0; s < p->nsn; ++s)
             {
                 NicsMFSN *sn = &p->sns[s];
@@ -1027,18 +903,81 @@ int nics_mf_build(NicsLUContext *ctx)
                 sn->D = p->lu_pool + loff; loff += ds;
                 sn->U = (sn->m > 0) ? (p->lu_pool + loff) : NULL; loff += us;
                 sn->L = (sn->m > 0) ? (p->lu_pool + loff) : NULL; loff += ls;
-                if (sn->is_spine && sn->m > 0)
+                sn->spine_cb = NULL;
+                sn->spine_cb_off = (size_t)-1;
+            }
+            for (s = 0; s < p->n_subtrees; ++s)
+            {
+                NicsMFSN *sn = &p->sns[p->subtrees[s]];
+                if (sn->m > 0 && sn->parent != NICS_EMPTY)
                 {
                     size_t cs = (((size_t)sn->m * sn->m_ld + 3U) & ~3ULL);
-                    sn->spine_cb = p->spine_pool + soff;
-                    soff += cs;
+                    sn->spine_cb_off = sub_cb_tot;
+                    sub_cb_tot += cs;
                 }
             }
+            if (p->n_spine > 0)
+            {
+                _uint_t *stk_sn = (_uint_t *)malloc((size_t)p->n_spine * sizeof(_uint_t));
+                size_t *stk_off = (size_t *)malloc((size_t)p->n_spine * sizeof(size_t));
+                if (!stk_sn || !stk_off) { free(stk_sn); free(stk_off); goto FAIL; }
+                for (_uint_t i = 0; i < p->n_spine; ++i)
+                {
+                    _uint_t sid = p->spine_order[i];
+                    NicsMFSN *sn = &p->sns[sid];
+                    _uint_t ci;
+                    for (ci = sn->nchild; ci > 0; --ci)
+                    {
+                        _uint_t ch = p->children[sn->ch_off + ci - 1];
+                        if (p->sns[ch].is_spine && p->sns[ch].m > 0)
+                        {
+                            if (top > 0 && stk_sn[top - 1] == ch)
+                            {
+                                top--;
+                                sp_cur = stk_off[top];
+                            }
+                            else
+                            {
+                                lifo_ok = 0;
+                                break;
+                            }
+                        }
+                    }
+                    if (!lifo_ok) break;
+                    if (sn->m > 0 && sn->parent != NICS_EMPTY)
+                    {
+                        size_t cs = (((size_t)sn->m * sn->m_ld + 3U) & ~3ULL);
+                        sn->spine_cb_off = sub_cb_tot + sp_cur;
+                        stk_sn[top] = sid;
+                        stk_off[top] = sp_cur;
+                        top++;
+                        sp_cur += cs;
+                        if (sp_cur > sp_peak) sp_peak = sp_cur;
+                    }
+                }
+                if (!lifo_ok)
+                {
+                    sp_peak = 0;
+                    for (_uint_t i = 0; i < p->n_spine; ++i)
+                    {
+                        NicsMFSN *sn = &p->sns[p->spine_order[i]];
+                        if (sn->m > 0 && sn->parent != NICS_EMPTY)
+                        {
+                            size_t cs = (((size_t)sn->m * sn->m_ld + 3U) & ~3ULL);
+                            sn->spine_cb_off = sub_cb_tot + sp_peak;
+                            sp_peak += cs;
+                        }
+                    }
+                }
+                free(stk_sn);
+                free(stk_off);
+            }
+            p->sub_cb_tot = sub_cb_tot;
+            p->spine_pool_req = sub_cb_tot + sp_peak;
         }
 
-        /* Precompute max CB stack & max front buffer size */
         {
-            size_t max_cb = 0, max_fd = 0;
+            size_t max_cb = 0, max_full_cb = 0, max_fd = 0;
             for (s = 0; s < p->n_subtrees; ++s)
                 mf_compute_cb_stack_req(p, p->subtrees[s], 0, &max_cb);
             for (s = 0; s < p->nsn; ++s)
@@ -1046,8 +985,11 @@ int nics_mf_build(NicsLUContext *ctx)
                 size_t F = (size_t)p->sns[s].bs + p->sns[s].m;
                 size_t ld = (F + 3U) & ~3ULL;
                 if (F * ld > max_fd) max_fd = F * ld;
+                if (p->sns[s].parent == NICS_EMPTY)
+                    mf_compute_cb_stack_req(p, s, 0, &max_full_cb);
             }
             p->max_sub_cb = max_cb + 16;
+            p->max_full_cb = max_full_cb + 16;
             p->max_front_d = max_fd + 16;
         }
     }
@@ -1058,16 +1000,207 @@ int nics_mf_build(NicsLUContext *ctx)
     ctx->mf_plan = p;
     ctx->mf_valid = 1;
 
-    free(lc_cnt); free(lc_ap); free(lc_ai); free(cur);
     free(ch_cnt); free(pos_map); free(sc_cnt); free(sc_off);
     free(b_r); free(b_c); free(en_head); free(en_next);
     return NICS_OK;
 
 FAIL:
+    free(ch_cnt); free(pos_map); free(sc_cnt); free(sc_off);
+    free(b_r); free(b_c); free(en_head); free(en_next);
+    ctx->mf_plan = p;
+    nics_mf_free(ctx);
+    return -1;
+}
+
+int nics_mf_build_from_skel(NicsLUContext *ctx, const NicsSymSkel *skel)
+{
+    _uint_t n, s;
+    NicsMFPlan *p = NULL;
+    size_t tot_cols;
+
+    nics_mf_free(ctx);
+    if (!ctx || !skel || ctx->is_complex || ctx->btf_active || ctx->n < 512)
+        return NICS_OK;
+    n = ctx->n;
+    if (ctx->has_static_scale || ctx->cfg[12] != 0.0 || ctx->cfg[18] > 0.0)
+        return NICS_OK;
+    if (!ctx->b_step || !ctx->b_map || !ctx->b_ap)
+        return NICS_OK;
+    if (skel->tot_flops < 1.5e7)
+        return NICS_OK;
+    if (skel->nnz_l <= n || (skel->tot_flops / (2.0 * (double)(skel->nnz_l - n))) < 30.0)
+        return NICS_OK;
+
+    p = (NicsMFPlan *)calloc(1, sizeof(NicsMFPlan));
+    if (!p) return NICS_OK;
+    p->n = n;
+    p->nsn = skel->nsn;
+    p->r2s = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    p->sns = (NicsMFSN *)calloc((size_t)p->nsn, sizeof(NicsMFSN));
+    tot_cols = (size_t)skel->cols_off[skel->nsn];
+    p->cols_pool = (_uint_t *)malloc((tot_cols ? tot_cols : 1) * sizeof(_uint_t));
+    p->rel_pool  = (_uint_t *)malloc((tot_cols ? tot_cols : 1) * sizeof(_uint_t));
+    if (!p->r2s || !p->sns || !p->cols_pool || !p->rel_pool)
+    {
+        ctx->mf_plan = p;
+        nics_mf_free(ctx);
+        return NICS_OK;
+    }
+    memcpy(p->r2s, skel->r2s, (size_t)n * sizeof(_uint_t));
+    if (tot_cols > 0) memcpy(p->cols_pool, skel->cols_pool, tot_cols * sizeof(_uint_t));
+    for (s = 0; s < p->nsn; ++s)
+    {
+        NicsMFSN *sn = &p->sns[s];
+        sn->s0 = skel->s0[s];
+        sn->bs = skel->bs[s];
+        sn->m  = skel->m[s];
+        sn->bs_ld = (sn->bs >= 4U) ? ((sn->bs + 3U) & ~3U) : sn->bs;
+        sn->m_ld  = (sn->m  >= 4U) ? ((sn->m  + 3U) & ~3U) : sn->m;
+        sn->subtree_id = -1;
+        if (sn->m > 0)
+        {
+            sn->cols = p->cols_pool + skel->cols_off[s];
+            sn->rel  = p->rel_pool + skel->cols_off[s];
+        }
+    }
+    (void)mf_build_finish(ctx, p);
+    return NICS_OK;
+}
+
+int nics_mf_build(NicsLUContext *ctx)
+{
+    _uint_t n = ctx->n, k, j, s, s0;
+    _uint_t *lc_cnt = NULL, *lc_ap = NULL, *lc_ai = NULL, *cur = NULL;
+    _uint_t *r2s = NULL;
+    NicsMFSN *sns = NULL;
+    NicsMFPlan *p = NULL;
+    size_t lnz;
+
+    nics_mf_free(ctx);
+
+    /* Eligibility guards: real, flat CSR LU, no BTF border, no custom scaling/perturbation */
+    if (ctx->is_complex || !ctx->use_flat_lu || ctx->btf_active || n < 512)
+        return NICS_OK;
+    if (ctx->stat[3] > 0.0 && ctx->stat[3] < 1.5e7)
+        return NICS_OK;
+    if (ctx->stat[3] > 0.0 && ctx->stat[4] > 0.0 && (ctx->stat[3] / ctx->stat[4]) < 30.0)
+        return NICS_OK;
+    if (ctx->has_static_scale || ctx->cfg[12] != 0.0 || ctx->cfg[18] > 0.0)
+        return NICS_OK;
+    if (!ctx->b_step || !ctx->b_map || !ctx->b_ap)
+        return NICS_OK;
+
+    /* 1. Build CSC of L (off-diagonal) & verify exact structural symmetry U == L^T */
+    if (!ctx->sym_lu_exact_sym)
+    {
+        lc_cnt = (_uint_t *)calloc((size_t)n, sizeof(_uint_t));
+        lc_ap  = (_uint_t *)malloc(((size_t)n + 1) * sizeof(_uint_t));
+        cur    = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+        if (!lc_cnt || !lc_ap || !cur) goto FAIL;
+
+        for (k = 0; k < n; ++k)
+            for (j = ctx->lu_l_ap[k]; j < ctx->lu_l_ap[k + 1]; ++j)
+                lc_cnt[ctx->lu_l_ai[j]]++;
+        lc_ap[0] = 0;
+        for (j = 0; j < n; ++j) lc_ap[j + 1] = lc_ap[j] + lc_cnt[j];
+        lnz = (size_t)lc_ap[n];
+        lc_ai = (_uint_t *)malloc((lnz ? lnz : 1) * sizeof(_uint_t));
+        if (!lc_ai) goto FAIL;
+        memcpy(cur, lc_ap, (size_t)n * sizeof(_uint_t));
+        for (k = 0; k < n; ++k)
+            for (j = ctx->lu_l_ap[k]; j < ctx->lu_l_ap[k + 1]; ++j)
+                lc_ai[cur[ctx->lu_l_ai[j]]++] = k;
+
+        /* Verify strict symmetry (L row/col matches U row/col in ascending order) */
+        for (j = 0; j < n; ++j)
+        {
+            _uint_t ul = ctx->lu_u_ap[j + 1] - ctx->lu_u_ap[j] - 1;
+            _uint_t ll = lc_ap[j + 1] - lc_ap[j];
+            _uint_t us = ctx->lu_u_ap[j] + 1;
+            _uint_t ls = lc_ap[j];
+            _uint_t q;
+            if (ul != ll) goto FAIL;
+            for (q = 0; q < ul; ++q)
+                if (ctx->lu_u_ai[us + q] != lc_ai[ls + q]) goto FAIL;
+        }
+    }
     free(lc_cnt); free(lc_ap); free(lc_ai); free(cur);
-    free(r2s); free(sns); free(ch_cnt); free(pos_map);
-    free(sc_cnt); free(sc_off); free(b_r); free(b_c);
-    free(en_head); free(en_next);
+    lc_cnt = lc_ap = lc_ai = cur = NULL;
+
+    /* 2. Partition [0..n) into exact symmetric supernodes (min_bs = 1) */
+    p = (NicsMFPlan *)calloc(1, sizeof(NicsMFPlan));
+    r2s = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    sns = (NicsMFSN *)calloc((size_t)n, sizeof(NicsMFSN));
+    if (!p || !r2s || !sns) goto FAIL;
+    p->n = n;
+
+    {
+        _uint_t nsn = 0;
+        size_t tot_cols = 0;
+        s0 = 0;
+        while (s0 < n)
+        {
+            _uint_t s1 = s0 + 1;
+            while (s1 < n)
+            {
+                _uint_t us0 = ctx->lu_u_ap[s1 - 1], ue0 = ctx->lu_u_ap[s1], ul0 = ue0 - us0;
+                _uint_t us1 = ctx->lu_u_ap[s1],     ue1 = ctx->lu_u_ap[s1 + 1], ul1 = ue1 - us1;
+                _uint_t q;
+                int ok = (ul0 == ul1 + 1) && (ul1 >= 1) && (ctx->lu_u_ai[us0 + 1] == s1);
+                if (ok)
+                {
+                    for (q = 0; q < ul1; ++q)
+                        if (ctx->lu_u_ai[us0 + 1 + q] != ctx->lu_u_ai[us1 + q]) { ok = 0; break; }
+                }
+                if (ok) s1++; else break;
+            }
+            {
+                NicsMFSN *sn = &sns[nsn];
+                _uint_t last = s1 - 1;
+                sn->s0 = s0;
+                sn->bs = s1 - s0;
+                sn->m  = ctx->lu_u_ap[last + 1] - ctx->lu_u_ap[last] - 1;
+                sn->bs_ld = (sn->bs >= 4U) ? ((sn->bs + 3U) & ~3U) : sn->bs;
+                sn->m_ld  = (sn->m  >= 4U) ? ((sn->m  + 3U) & ~3U) : sn->m;
+                sn->subtree_id = -1;
+                tot_cols += sn->m;
+                for (k = s0; k < s1; ++k) r2s[k] = nsn;
+                nsn++;
+                s0 = s1;
+            }
+        }
+        p->nsn = nsn;
+        p->r2s = r2s;
+        p->sns = sns;
+        r2s = NULL; sns = NULL;
+
+        /* Copy trailing column lists into one flat pool */
+        p->cols_pool = (_uint_t *)malloc((tot_cols ? tot_cols : 1) * sizeof(_uint_t));
+        p->rel_pool  = (_uint_t *)malloc((tot_cols ? tot_cols : 1) * sizeof(_uint_t));
+        if (!p->cols_pool || !p->rel_pool) goto FAIL;
+        {
+            size_t coff = 0;
+            for (s = 0; s < p->nsn; ++s)
+            {
+                NicsMFSN *sn = &p->sns[s];
+                _uint_t last = sn->s0 + sn->bs - 1;
+                if (sn->m > 0)
+                {
+                    sn->cols = p->cols_pool + coff;
+                    sn->rel  = p->rel_pool + coff;
+                    memcpy(sn->cols, ctx->lu_u_ai + ctx->lu_u_ap[last] + 1, (size_t)sn->m * sizeof(_uint_t));
+                    coff += sn->m;
+                }
+            }
+        }
+    }
+
+    (void)mf_build_finish(ctx, p);
+    return NICS_OK;
+
+FAIL:
+    free(lc_cnt); free(lc_ap); free(lc_ai); free(cur);
+    free(r2s); free(sns);
     if (p)
     {
         ctx->mf_plan = p;
@@ -1257,21 +1390,11 @@ static int mf_run_subtree(
     NicsMFSN *sn = &p->sns[s];
     _uint_t bs = sn->bs, m = sn->m, F = bs + m, ld = (F + 3U) & ~3U;
     _uint_t ci, i;
-    size_t ch_sp[64];
+    size_t *ch_sp_ptr = p->ch_sp_buf + sn->ch_off;
     size_t sp = sp_in;
     double *cb_stack = p->cb_stacks[tid];
     double *M = p->front_bufs[tid];
     int rc;
-
-    /* For nodes with arbitrary fanout, allocate temp ch_sp if > 64 */
-    size_t *ch_sp_ptr = ch_sp;
-    size_t *ch_sp_heap = NULL;
-    if (sn->nchild > 64)
-    {
-        ch_sp_heap = (size_t *)malloc((size_t)sn->nchild * sizeof(size_t));
-        if (!ch_sp_heap) return NICS_ERR_OOM;
-        ch_sp_ptr = ch_sp_heap;
-    }
 
     /* 1. Recurse on children (all CBs pushed on worker's private L2-hot stack) */
     for (ci = 0; ci < sn->nchild; ++ci)
@@ -1279,7 +1402,7 @@ static int mf_run_subtree(
         _uint_t ch = p->children[sn->ch_off + ci];
         ch_sp_ptr[ci] = sp;
         rc = mf_run_subtree(ctx, p, ch, tid, ax, check_stab, sp, &sp);
-        if (rc != NICS_OK) { free(ch_sp_heap); return rc; }
+        if (rc != NICS_OK) return rc;
     }
 
     /* 2. Zero front & scatter A */
@@ -1290,14 +1413,13 @@ static int mf_run_subtree(
         M[(size_t)sc->r * ld + sc->c] = ax[sc->ax_pos];
     }
 
-    /* 3. Extend-Add children CBs into front M (AVX2 contiguous runs) */
+    /* 3. Extend-Add children CBs into front M (AVX2/AVX-512 contiguous runs) */
     for (ci = 0; ci < sn->nchild; ++ci)
     {
         const NicsMFSN *ch = &p->sns[p->children[sn->ch_off + ci]];
         const double *cb = cb_stack + ch_sp_ptr[ci];
         mf_extend_add_rows(M, ld, cb, ch->m_ld, ch->rel, ch->m, 0, ch->m);
     }
-    free(ch_sp_heap);
 
     /* 4. Factorize panel [D U; L] and copy to permanent storage */
     rc = mf_panel_and_copy(ctx, p, sn, M, ld, ax, check_stab, &p->par_sing_row);
@@ -1326,53 +1448,6 @@ static int mf_run_subtree(
     return NICS_OK;
 }
 
-/* Assemble & panel-factor a spine node (called on thread 0; children CBs already ready) */
-static int mf_spine_assemble_and_panel(
-    NicsLUContext *ctx,
-    NicsMFPlan *p,
-    _uint_t s,
-    const double *ax,
-    int check_stab,
-    double **out_M,
-    _uint_t *out_ld,
-    _uint_t *out_last_b0)
-{
-    NicsMFSN *sn = &p->sns[s];
-    _uint_t bs = sn->bs, m = sn->m, F = bs + m, ld = (F + 3U) & ~3U;
-    double *M = p->front_bufs[0];
-    _uint_t ci, i, j;
-    const _uint_t PB = 32U;
-    int rc;
-
-    memset(M, 0, (size_t)F * ld * sizeof(double));
-    for (i = 0; i < sn->nscat; ++i)
-    {
-        const NicsMFScat *sc = &sn->scats[i];
-        M[(size_t)sc->r * ld + sc->c] = ax[sc->ax_pos];
-    }
-    for (ci = 0; ci < sn->nchild; ++ci)
-    {
-        const NicsMFSN *ch = &p->sns[p->children[sn->ch_off + ci]];
-        const double *cb = ch->spine_cb; /* stored here for children of spine nodes! */
-        _uint_t cm = ch->m, cld = ch->m_ld;
-        const _uint_t *rel = ch->rel;
-        for (i = 0; i < cm; ++i)
-        {
-            double *dst = M + (size_t)rel[i] * ld;
-            const double *src = cb + (size_t)i * cld;
-            for (j = 0; j < cm; ++j)
-                dst[rel[j]] += src[j];
-        }
-    }
-
-    rc = mf_panel_and_copy(ctx, p, sn, M, ld, ax, check_stab, &p->par_sing_row);
-    if (rc != NICS_OK) return rc;
-    *out_M = M;
-    *out_ld = ld;
-    *out_last_b0 = (bs > 0) ? (((bs - 1U) / PB) * PB) : 0;
-    return NICS_OK;
-}
-
 /* Note: allocate spine_cb for direct-child subtree roots of spine nodes! */
 static inline void mf_barrier_wait(NicsMFPlan *p, int n_act, int *my_gen)
 {
@@ -1383,45 +1458,19 @@ static inline void mf_barrier_wait(NicsMFPlan *p, int n_act, int *my_gen)
 /* Ensure direct-child subtree roots of spine nodes have a spine_cb slot! */
 static int mf_ensure_subtree_cbs(NicsMFPlan *p)
 {
-    _uint_t i;
-    size_t extra = 0;
+    _uint_t s;
     if (p->alloc_threads) return NICS_OK;
-    for (i = 0; i < p->n_subtrees; ++i)
-    {
-        NicsMFSN *sn = &p->sns[p->subtrees[i]];
-        if (sn->m > 0 && !sn->spine_cb)
-            extra += (((size_t)sn->m * sn->m_ld + 3U) & ~3ULL);
-    }
-    if (extra > 0)
+    if (p->spine_pool_req > 0)
     {
         void *np = NULL;
-        size_t old_sz = p->spine_pool_sz;
-        if (posix_memalign(&np, 32, (old_sz + extra) * sizeof(double)) != 0) return NICS_ERR_OOM;
-        if (p->spine_pool)
+        if (posix_memalign(&np, 64, p->spine_pool_req * sizeof(double)) != 0)
+            return NICS_ERR_OOM;
+        p->spine_pool = (double *)np;
+        p->spine_pool_sz = p->spine_pool_req;
+        for (s = 0; s < p->nsn; ++s)
         {
-            double *new_pool = (double *)np;
-            size_t s;
-            memcpy(new_pool, p->spine_pool, old_sz * sizeof(double));
-            for (s = 0; s < p->nsn; ++s)
-                if (p->sns[s].spine_cb)
-                    p->sns[s].spine_cb = new_pool + (p->sns[s].spine_cb - p->spine_pool);
-            free(p->spine_pool);
-            p->spine_pool = new_pool;
-        }
-        else p->spine_pool = (double *)np;
-        {
-            size_t off = old_sz;
-            for (i = 0; i < p->n_subtrees; ++i)
-            {
-                NicsMFSN *sn = &p->sns[p->subtrees[i]];
-                if (sn->m > 0 && !sn->spine_cb)
-                {
-                    size_t cs = (((size_t)sn->m * sn->m_ld + 3U) & ~3ULL);
-                    sn->spine_cb = p->spine_pool + off;
-                    off += cs;
-                }
-            }
-            p->spine_pool_sz = off;
+            size_t off = p->sns[s].spine_cb_off;
+            p->sns[s].spine_cb = (off != (size_t)-1) ? (p->spine_pool + off) : NULL;
         }
     }
     p->alloc_threads = 1;
@@ -1440,44 +1489,20 @@ int nics_mf_factor_serial(NicsLUContext *ctx, const _double_t *ax)
     int check_stab = ctx->par_check_piv_stab;
     if (!p) return NICS_ERR_NOT_ANALYZED;
 
-    rc = mf_ensure_subtree_cbs(p);
-    if (rc != NICS_OK) return rc;
-    rc = mf_ensure_worker_bufs(p, 0, p->max_sub_cb, p->max_front_d);
+    rc = mf_ensure_worker_bufs(p, 0, p->max_full_cb, p->max_front_d);
     if (rc != NICS_OK) return rc;
 
     p->par_ax = ax;
     p->par_error = NICS_OK;
 
-    /* Run all coarse subtrees */
-    for (i = 0; i < p->n_subtrees; ++i)
+    /* Run full elimination forest on worker 0's L2-hot LIFO stack with AVX-512/AVX2 extend-add */
+    for (i = 0; i < p->nsn; ++i)
     {
-        _uint_t s = p->subtrees[i];
-        NicsMFSN *sn = &p->sns[s];
-        size_t sp_out = 0;
-        rc = mf_run_subtree(ctx, p, s, 0, ax, check_stab, 0, &sp_out);
-        if (rc != NICS_OK) { ctx->stat[18] = (double)p->par_sing_row; return rc; }
-        if (sn->m > 0 && sn->spine_cb)
-            memcpy(sn->spine_cb, p->cb_stacks[0], (size_t)sn->m * sn->m_ld * sizeof(double));
-    }
-
-    /* Run spine nodes in exact postorder */
-    for (i = 0; i < p->n_spine; ++i)
-    {
-        _uint_t s = p->spine_order[i];
-        NicsMFSN *sn = &p->sns[s];
-        double *M = NULL;
-        _uint_t ld = 0, last_b0 = 0;
-        rc = mf_spine_assemble_and_panel(ctx, p, s, ax, check_stab, &M, &ld, &last_b0);
-        if (rc != NICS_OK) { ctx->stat[18] = (double)p->par_sing_row; return rc; }
-        if (sn->m > 0)
+        if (p->sns[i].parent == NICS_EMPTY)
         {
-            _uint_t r;
-            mf_dgemm_sub(M + (size_t)sn->bs * ld + sn->bs, ld,
-                         M + (size_t)sn->bs * ld + last_b0, ld,
-                         M + (size_t)last_b0 * ld + sn->bs, ld,
-                         0, sn->m, 0, sn->m, sn->bs - last_b0);
-            for (r = 0; r < sn->m; ++r)
-                memcpy(sn->spine_cb + (size_t)r * sn->m_ld, M + (size_t)(sn->bs + r) * ld + sn->bs, (size_t)sn->m * sizeof(double));
+            size_t sp_out = 0;
+            rc = mf_run_subtree(ctx, p, i, 0, ax, check_stab, 0, &sp_out);
+            if (rc != NICS_OK) { ctx->stat[18] = (double)p->par_sing_row; return rc; }
         }
     }
 
@@ -1703,58 +1728,62 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
             memcpy(sn->spine_cb, p->cb_stacks[tid], (size_t)sn->m * sn->m_ld * sizeof(double));
     }
 
-    /* Phase 2: Collaborative spine supernodes — parallel memset, extend-add, TRSM, DGEMM, and extract! */
-    for (i = 0; i < p->n_spine; ++i)
+    /* Phase 2: Collaborative spine supernodes — batch small spines on tid 0 with zero barriers! */
+    if (p->n_spine > 0)
     {
-        _uint_t s = p->spine_order[i];
-        NicsMFSN *sn = &p->sns[s];
-        _uint_t bs = sn->bs, m = sn->m, F = bs + m;
-        _uint_t ld = (F + 3U) & ~3U;
-        double *M = p->front_bufs[0];
-        const _uint_t PB = 32U;
-        _uint_t b0;
-
-        /* Wait for Phase 1 / previous spine node's CB copy */
+        int synced = 1;
         mf_barrier_wait(p, n_act, &my_gen);
-        if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
-
-        /* Fast serial path for modest spine nodes to avoid inner barrier overhead */
-        if (sn->self_flops < 5.0e5 || F < 96U)
+        for (i = 0; i < p->n_spine; ++i)
         {
-            if (tid == 0)
+            _uint_t s = p->spine_order[i];
+            NicsMFSN *sn = &p->sns[s];
+            _uint_t bs = sn->bs, m = sn->m, F = bs + m;
+            _uint_t ld = (F + 3U) & ~3U;
+            double *M = p->front_bufs[0];
+            const _uint_t PB = 32U;
+            _uint_t b0;
+            int is_par = (sn->self_flops >= 2.0e6 && F >= 128U);
+
+            if (!is_par)
             {
-                _uint_t ci, r;
-                int rc;
-                memset(M, 0, (size_t)F * ld * sizeof(double));
-                for (r = 0; r < sn->nscat; ++r)
+                if (tid == 0 && __atomic_load_n(&p->par_error, __ATOMIC_RELAXED) == NICS_OK)
                 {
-                    const NicsMFScat *sc = &sn->scats[r];
-                    M[(size_t)sc->r * ld + sc->c] = ax[sc->ax_pos];
+                    _uint_t ci, r;
+                    int rc;
+                    memset(M, 0, (size_t)F * ld * sizeof(double));
+                    for (r = 0; r < sn->nscat; ++r)
+                    {
+                        const NicsMFScat *sc = &sn->scats[r];
+                        M[(size_t)sc->r * ld + sc->c] = ax[sc->ax_pos];
+                    }
+                    for (ci = 0; ci < sn->nchild; ++ci)
+                    {
+                        const NicsMFSN *ch = &p->sns[p->children[sn->ch_off + ci]];
+                        mf_extend_add_rows(M, ld, ch->spine_cb, ch->m_ld, ch->rel, ch->m, 0, ch->m);
+                    }
+                    rc = mf_panel_and_copy(ctx, p, sn, M, ld, ax, check_stab, &p->par_sing_row);
+                    if (rc != NICS_OK)
+                    {
+                        int exp = NICS_OK;
+                        __atomic_compare_exchange_n(&p->par_error, &exp, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                    }
+                    else if (m > 0 && sn->spine_cb)
+                    {
+                        _uint_t last_b0 = (bs > 0) ? (((bs - 1U) / 32U) * 32U) : 0;
+                        mf_dgemm_sub(M + (size_t)bs * ld + bs, ld,
+                                     M + (size_t)bs * ld + last_b0, ld,
+                                     M + (size_t)last_b0 * ld + bs, ld,
+                                     0, m, 0, m, bs - last_b0);
+                        for (r = 0; r < m; ++r)
+                            memcpy(sn->spine_cb + (size_t)r * sn->m_ld, M + (size_t)(bs + r) * ld + bs, (size_t)m * sizeof(double));
+                    }
                 }
-                for (ci = 0; ci < sn->nchild; ++ci)
-                {
-                    const NicsMFSN *ch = &p->sns[p->children[sn->ch_off + ci]];
-                    mf_extend_add_rows(M, ld, ch->spine_cb, ch->m_ld, ch->rel, ch->m, 0, ch->m);
-                }
-                rc = mf_panel_and_copy(ctx, p, sn, M, ld, ax, check_stab, &p->par_sing_row);
-                if (rc != NICS_OK)
-                {
-                    int exp = NICS_OK;
-                    __atomic_compare_exchange_n(&p->par_error, &exp, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-                }
-                else if (m > 0)
-                {
-                    _uint_t last_b0 = (bs > 0) ? (((bs - 1U) / 32U) * 32U) : 0;
-                    mf_dgemm_sub(M + (size_t)bs * ld + bs, ld,
-                                 M + (size_t)bs * ld + last_b0, ld,
-                                 M + (size_t)last_b0 * ld + bs, ld,
-                                 0, m, 0, m, bs - last_b0);
-                    for (r = 0; r < m; ++r)
-                        memcpy(sn->spine_cb + (size_t)r * sn->m_ld, M + (size_t)(bs + r) * ld + bs, (size_t)m * sizeof(double));
-                }
+                synced = 0;
+                continue;
             }
-            continue;
-        }
+
+            if (!synced) mf_barrier_wait(p, n_act, &my_gen);
+            if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
 
         /* 1. Parallel zero of front M */
         {
@@ -2011,7 +2040,7 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
                                      M + (size_t)b0 * ld + b1, ld,
                                      r0, r1, 0, ncol, b1 - b0);
                         /* If last panel, immediately copy this thread's CB slice into spine_cb! */
-                        if (b1 == bs && m > 0)
+                        if (b1 == bs && m > 0 && sn->spine_cb)
                         {
                             _uint_t r;
                             for (r = r0; r < r1; ++r)
@@ -2043,6 +2072,9 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
                 for (r = l0; r < l1; ++r)
                     memcpy(sn->L + (size_t)r * sn->bs_ld, M + (size_t)(bs + r) * ld, (size_t)bs * sizeof(double));
             }
+        }
+            mf_barrier_wait(p, n_act, &my_gen);
+            synced = 1;
         }
     }
 }
@@ -2884,7 +2916,82 @@ void nics_mf_sync_to_flat_lu(NicsLUContext *ctx)
 {
     NicsMFPlan *p = (NicsMFPlan *)ctx->mf_plan;
     _uint_t s;
-    if (!p || !ctx->mf_dirty || !ctx->use_flat_lu) return;
+    if (!p || !ctx->use_flat_lu) return;
+    if (!ctx->mf_dirty && ctx->lu_l_ap && ctx->lu_u_ap && ctx->lu_l_ai && ctx->lu_u_ai && ctx->lu_l_ax && ctx->lu_u_ax)
+        return;
+
+    /* Lazy materialization of flat CSR LU pattern & value arrays when built from skeleton */
+    if (!ctx->lu_l_ap || !ctx->lu_u_ap || !ctx->lu_l_ai || !ctx->lu_u_ai || !ctx->lu_l_ax || !ctx->lu_u_ax)
+    {
+        _uint_t n = ctx->n, r, c, q;
+        _uint_t *l_cnt = (_uint_t *)calloc((size_t)n, sizeof(_uint_t));
+        _uint_t *l_ap  = (_uint_t *)malloc(((size_t)n + 1) * sizeof(_uint_t));
+        _uint_t *u_ap  = (_uint_t *)malloc(((size_t)n + 1) * sizeof(_uint_t));
+        _uint_t *l_cur = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+        _uint_t *l_ai = NULL, *u_ai = NULL;
+        _double_t *l_ax = NULL, *u_ax = NULL;
+        size_t l_tot = 0, u_tot = 0;
+        if (!l_cnt || !l_ap || !u_ap || !l_cur)
+        { free(l_cnt); free(l_ap); free(u_ap); free(l_cur); return; }
+
+        u_ap[0] = 0;
+        for (s = 0; s < p->nsn; ++s)
+        {
+            const NicsMFSN *sn = &p->sns[s];
+            _uint_t bs = sn->bs, m = sn->m, s0 = sn->s0;
+            for (r = 0; r < bs; ++r)
+            {
+                l_cnt[s0 + r] += r;
+                u_tot += (size_t)(bs - r) + (size_t)m;
+                u_ap[s0 + r + 1] = (_uint_t)u_tot;
+            }
+            for (q = 0; q < m; ++q)
+                l_cnt[sn->cols[q]] += bs;
+        }
+        l_ap[0] = 0;
+        for (r = 0; r < n; ++r)
+        {
+            l_cur[r] = (_uint_t)l_tot;
+            l_tot += (size_t)l_cnt[r];
+            l_ap[r + 1] = (_uint_t)l_tot;
+        }
+        free(l_cnt);
+
+        l_ai = (_uint_t *)malloc((l_tot ? l_tot : 1) * sizeof(_uint_t));
+        u_ai = (_uint_t *)malloc((u_tot ? u_tot : 1) * sizeof(_uint_t));
+        l_ax = (_double_t *)malloc((l_tot ? l_tot : 1) * sizeof(_double_t));
+        u_ax = (_double_t *)malloc((u_tot ? u_tot : 1) * sizeof(_double_t));
+        if (!l_ai || !u_ai || !l_ax || !u_ax)
+        { free(l_ap); free(u_ap); free(l_cur); free(l_ai); free(u_ai); free(l_ax); free(u_ax); return; }
+
+        for (s = 0; s < p->nsn; ++s)
+        {
+            const NicsMFSN *sn = &p->sns[s];
+            _uint_t bs = sn->bs, m = sn->m, s0 = sn->s0;
+            for (r = 0; r < bs; ++r)
+            {
+                _uint_t row = s0 + r, us = u_ap[row];
+                for (c = 0; c < r; ++c) l_ai[l_cur[row]++] = s0 + c;
+                for (c = r; c < bs; ++c) u_ai[us + (c - r)] = s0 + c;
+                for (q = 0; q < m; ++q)  u_ai[us + (bs - r) + q] = sn->cols[q];
+            }
+            for (q = 0; q < m; ++q)
+            {
+                _uint_t row = sn->cols[q];
+                for (c = 0; c < bs; ++c) l_ai[l_cur[row]++] = s0 + c;
+            }
+        }
+        free(l_cur);
+
+        free(ctx->lu_l_ap); free(ctx->lu_l_ai); free(ctx->lu_l_ax);
+        free(ctx->lu_u_ap); free(ctx->lu_u_ai); free(ctx->lu_u_ax);
+        ctx->lu_l_ap = l_ap; ctx->lu_l_ai = l_ai; ctx->lu_l_ax = l_ax;
+        ctx->lu_u_ap = u_ap; ctx->lu_u_ai = u_ai; ctx->lu_u_ax = u_ax;
+        ctx->flat_l_cap = l_tot ? l_tot : 1;
+        ctx->flat_u_cap = u_tot ? u_tot : 1;
+        ctx->flat_alloc_bytes = ctx->flat_l_cap * (sizeof(_uint_t) + sizeof(_double_t))
+                              + ctx->flat_u_cap * (sizeof(_uint_t) + sizeof(_double_t));
+    }
 
     /* For each supernode s, D[r, c] holds U (c>=r) and L (c<r); U[r, q] holds U[s0+r, cols[q]];
      * L[i, c] holds L[cols[i], s0+c].

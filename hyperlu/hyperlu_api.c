@@ -48,6 +48,29 @@ static void run_order_cands_parallel_temp(NicsLUContext *ctx, int count)
         pthread_join(th[i], NULL);
 }
 
+typedef struct BtfOrdCache
+{
+    _uint_t  bs;
+    size_t   snz;
+    uint64_t hash;
+    _uint_t *sap;
+    _uint_t *sai;
+    _uint_t *perm;
+    double   fl;
+    double   nn;
+    int      method;
+} BtfOrdCache;
+
+static uint64_t btf_sym_hash(_uint_t bs, size_t snz, const _uint_t *sap, const _uint_t *sai)
+{
+    uint64_t h = 14695981039346656037ULL;
+    _uint_t i;
+    size_t p;
+    for (i = 0; i <= bs; ++i) { h ^= (uint64_t)sap[i]; h *= 1099511628211ULL; }
+    for (p = 0; p < snz; ++p) { h ^= (uint64_t)sai[p]; h *= 1099511628211ULL; }
+    return h;
+}
+
 static void set_default_cfg(_double_t cfg[NICSLU_CFG_LEN])
 {
     memset(cfg, 0, NICSLU_CFG_LEN * sizeof(_double_t));
@@ -433,6 +456,9 @@ int NicsLU_Analyze(
                 if (blk_of && g2l && saved_ptr)
                 {
                     double tot_fl = 0.0, tot_nn = 0.0;
+                    BtfOrdCache bcache[8];
+                    int nbcache = 0;
+                    memset(bcache, 0, sizeof(bcache));
                     memcpy(saved_ptr, btf_ptr, ((size_t)nblocks + 1) * sizeof(_uint_t));
                     for (bi = 0; bi < n; ++bi) g2l[bi] = NICS_EMPTY;
                     for (bi = 0; bi < nblocks; ++bi)
@@ -484,52 +510,116 @@ int NicsLU_Analyze(
                                 {
                                     _uint_t dth = (ctx->cfg[4] > 0.0) ? (_uint_t)(ctx->cfg[4] * sqrt((double)bs)) : bs;
                                     double blk_fl = 0.0, blk_nn = 0.0;
+                                    int blk_method = chosen_ord;
+                                    int cache_hit = 0, cacheable = 0;
+                                    size_t s_snz = (size_t)sub_sap[bs];
+                                    uint64_t bhash = 0;
                                     if (dth < 16) dth = 16;
-                                    if (ord_mode >= ORDERING_AMD && ord_mode <= ORDERING_AMDF)
+                                    if (bs >= 64U && s_snz <= 2000000ULL)
+                                    {
+                                        int ci;
+                                        cacheable = 1;
+                                        bhash = btf_sym_hash(bs, s_snz, sub_sap, sub_sai);
+                                        for (ci = 0; ci < nbcache; ++ci)
+                                        {
+                                            if (bcache[ci].bs == bs && bcache[ci].snz == s_snz && bcache[ci].hash == bhash &&
+                                                memcmp(bcache[ci].sap, sub_sap, ((size_t)bs + 1U) * sizeof(_uint_t)) == 0 &&
+                                                (s_snz == 0 || memcmp(bcache[ci].sai, sub_sai, s_snz * sizeof(_uint_t)) == 0))
+                                            {
+                                                memcpy(sub_perm, bcache[ci].perm, (size_t)bs * sizeof(_uint_t));
+                                                blk_fl = bcache[ci].fl;
+                                                blk_nn = bcache[ci].nn;
+                                                blk_method = bcache[ci].method;
+                                                if (bs > 8) chosen_ord = blk_method;
+                                                cache_hit = 1;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (!cache_hit && ord_mode >= ORDERING_AMD && ord_mode <= ORDERING_AMDF)
                                     {
                                         _uint_t eh = 0;
                                         nics_compute_ordering_and_cost(ord_mode, bs, sub_sap, sub_sai, dth, sub_perm,
                                                                        &eh, &blk_fl, &blk_nn);
+                                        blk_method = ord_mode;
                                         chosen_ord = ord_mode;
                                     }
-                                    else
+                                    else if (!cache_hit)
                                     {
-                                        static const int bm[6] = { ORDERING_AMO3, ORDERING_AMO2, ORDERING_AMDF,
+                                        static const int bm[6] = { ORDERING_AMDF, ORDERING_AMO2, ORDERING_AMO3,
                                                                    ORDERING_AMO1, ORDERING_AMM, ORDERING_AMD };
                                         NicsOrderCand bcands[6];
-                                        int m_i, b_c = -1;
+                                        int m_i, b_c = -1, n_bc = 6;
                                         double bfl = 1e300;
                                         int use_nnz = (ctx->cfg[22] < 0.0);
                                         memset(bcands, 0, sizeof(bcands));
                                         for (m_i = 0; m_i < 6; ++m_i) bcands[m_i].method = bm[m_i];
-                                        if (ord_mode == ORDERING_BEST_PARALLEL && bs >= 256)
+                                        if (ord_mode == ORDERING_BEST_PARALLEL)
                                         {
-                                            _uint_t saved_n = ctx->n;
-                                            _uint_t *saved_rpi = ctx->row_perm_init;
-                                            ctx->n = bs;
-                                            ctx->row_perm_init = NULL;
-                                            ctx->par_sym_ap = sub_sap;
-                                            ctx->par_sym_ai = sub_sai;
-                                            ctx->par_dense_thresh = dth;
-                                            ctx->par_order_cands = bcands;
-                                            ctx->par_order_count = 6;
-                                            ctx->par_order_next = 0;
-                                            if (ctx->threads_created && ctx->pool_size > 1)
+                                            _uint_t *bp0 = (_uint_t *)malloc((size_t)bs * sizeof(_uint_t));
+                                            double t_s0 = nics_now_sec(), t_seed, fl_eff;
+                                            bcands[0].perm = bp0;
+                                            bcands[0].status = NICS_ERR_OOM;
+                                            if (bp0 && nics_compute_ordering_and_cost(ORDERING_AMDF, bs, sub_sap, sub_sai, dth, bp0,
+                                                                                      &bcands[0].etree_height, &bcands[0].pred_flops,
+                                                                                      &bcands[0].pred_nnz) == NICS_OK)
                                             {
-                                                ctx->active_threads = (ctx->pool_size < 6) ? ctx->pool_size : 6;
-                                                nics_parallel_dispatch(ctx, NICS_JOB_ORDERING);
+                                                bcands[0].status = NICS_OK;
                                             }
-                                            else if (bs >= 512)
+                                            t_seed = nics_now_sec() - t_s0;
+                                            fl_eff = bcands[0].pred_flops * (ctx->is_complex ? 4.0 : 1.0);
+                                            if (bcands[0].status == NICS_OK && fl_eff < 4.0e6)
                                             {
-                                                run_order_cands_parallel_temp(ctx, 6);
+                                                n_bc = 1;
                                             }
                                             else
                                             {
-                                                for (m_i = 0; m_i < 6; ++m_i)
-                                                    nics_run_ordering_candidate(ctx, &bcands[m_i]);
+                                                _uint_t saved_n = ctx->n;
+                                                _uint_t saved_sym_n = ctx->par_sym_n;
+                                                _uint_t saved_orig_n = ctx->par_orig_n;
+                                                const _uint_t *saved_vwgt = ctx->par_sym_vwgt;
+                                                _uint_t *saved_rpi = ctx->row_perm_init;
+                                                double seed_fl = (bcands[0].status == NICS_OK) ? bcands[0].pred_flops : 1e300;
+                                                uint64_t seed_bits;
+                                                memcpy(&seed_bits, &seed_fl, sizeof(double));
+                                                n_bc = (t_seed > 0.025) ? 4 : 6;
+                                                ctx->n = bs;
+                                                ctx->row_perm_init = NULL;
+                                                ctx->par_sym_ap = sub_sap;
+                                                ctx->par_sym_ai = sub_sai;
+                                                ctx->par_sym_n = bs;
+                                                ctx->par_orig_n = bs;
+                                                ctx->par_sym_vwgt = NULL;
+                                                ctx->par_dense_thresh = dth;
+                                                ctx->par_order_cands = &bcands[1];
+                                                ctx->par_order_count = n_bc - 1;
+                                                ctx->par_order_next = 0;
+                                                ctx->par_order_abort_nd = 0;
+                                                ctx->par_order_amd_done = 0;
+                                                ctx->par_order_amd_total = 0;
+                                                ctx->par_order_allow_lb_prune = (!use_nnz && bcands[0].status == NICS_OK) ? 1 : 0;
+                                                ctx->par_order_best_fl_bits = seed_bits;
+                                                if (bs >= 256 && ctx->threads_created && ctx->pool_size > 1)
+                                                {
+                                                    int rem = n_bc - 1;
+                                                    ctx->active_threads = (ctx->pool_size < rem) ? ctx->pool_size : rem;
+                                                    nics_parallel_dispatch(ctx, NICS_JOB_ORDERING);
+                                                }
+                                                else if (bs >= 512)
+                                                {
+                                                    run_order_cands_parallel_temp(ctx, n_bc - 1);
+                                                }
+                                                else
+                                                {
+                                                    for (m_i = 1; m_i < n_bc; ++m_i)
+                                                        nics_run_ordering_candidate(ctx, &bcands[m_i]);
+                                                }
+                                                ctx->n = saved_n;
+                                                ctx->par_sym_n = saved_sym_n;
+                                                ctx->par_orig_n = saved_orig_n;
+                                                ctx->par_sym_vwgt = saved_vwgt;
+                                                ctx->row_perm_init = saved_rpi;
                                             }
-                                            ctx->n = saved_n;
-                                            ctx->row_perm_init = saved_rpi;
                                         }
                                         else
                                         {
@@ -546,7 +636,7 @@ int NicsLU_Analyze(
                                                 }
                                             }
                                         }
-                                        for (m_i = 0; m_i < 6; ++m_i)
+                                        for (m_i = 0; m_i < n_bc; ++m_i)
                                         {
                                             if (bcands[m_i].status != NICS_OK || !bcands[m_i].perm) continue;
                                             double metric = use_nnz ? bcands[m_i].pred_nnz : bcands[m_i].pred_flops;
@@ -559,8 +649,38 @@ int NicsLU_Analyze(
                                                 memcpy(sub_perm, bcands[m_i].perm, (size_t)bs * sizeof(_uint_t));
                                             }
                                         }
-                                        if (b_c >= 0 && bs > 8) chosen_ord = bcands[b_c].method;
-                                        for (m_i = 0; m_i < 6; ++m_i) free(bcands[m_i].perm);
+                                        if (b_c >= 0)
+                                        {
+                                            blk_method = bcands[b_c].method;
+                                            if (bs > 8) chosen_ord = blk_method;
+                                        }
+                                        for (m_i = 0; m_i < n_bc; ++m_i) free(bcands[m_i].perm);
+                                    }
+                                    if (!cache_hit && cacheable && nbcache < 8)
+                                    {
+                                        _uint_t *csap = (_uint_t *)malloc(((size_t)bs + 1U) * sizeof(_uint_t));
+                                        _uint_t *csai = (_uint_t *)malloc((s_snz ? s_snz : 1U) * sizeof(_uint_t));
+                                        _uint_t *cperm = (_uint_t *)malloc((size_t)bs * sizeof(_uint_t));
+                                        if (csap && csai && cperm)
+                                        {
+                                            memcpy(csap, sub_sap, ((size_t)bs + 1U) * sizeof(_uint_t));
+                                            if (s_snz > 0) memcpy(csai, sub_sai, s_snz * sizeof(_uint_t));
+                                            memcpy(cperm, sub_perm, (size_t)bs * sizeof(_uint_t));
+                                            bcache[nbcache].bs = bs;
+                                            bcache[nbcache].snz = s_snz;
+                                            bcache[nbcache].hash = bhash;
+                                            bcache[nbcache].sap = csap;
+                                            bcache[nbcache].sai = csai;
+                                            bcache[nbcache].perm = cperm;
+                                            bcache[nbcache].fl = blk_fl;
+                                            bcache[nbcache].nn = blk_nn;
+                                            bcache[nbcache].method = blk_method;
+                                            nbcache++;
+                                        }
+                                        else
+                                        {
+                                            free(csap); free(csai); free(cperm);
+                                        }
                                     }
                                     tot_fl += blk_fl;
                                     tot_nn += blk_nn;
@@ -579,6 +699,12 @@ int NicsLU_Analyze(
                             free(sub_ap); free(sub_ai); free(sub_perm);
                             for (q = 0; q < bs; ++q) g2l[btf_perm[s0 + q]] = NICS_EMPTY;
                         }
+                    }
+                    for (int ci = 0; ci < nbcache; ++ci)
+                    {
+                        free(bcache[ci].sap);
+                        free(bcache[ci].sai);
+                        free(bcache[ci].perm);
                     }
                     free(g2l);
                     free(btf_perm);
@@ -671,48 +797,133 @@ int NicsLU_Analyze(
             }
             int n_cands, c, best_c = -1;
             int use_nnz = (ctx->cfg[22] < 0.0);
+            NicsCompGraph cg;
+            const _uint_t *ord_sap, *ord_sai, *ord_vwgt;
+            _uint_t ord_n;
+            double inf_fl = 1e300;
+            uint64_t inf_bits;
+            memcpy(&inf_bits, &inf_fl, sizeof(double));
             memset(cands, 0, sizeof(cands));
-            if (ord_mode == ORDERING_BEST_PARALLEL && n >= 15000 && use_nd)
-            {
-                n_cands = 4;
-                for (c = 0; c < n_cands; ++c) cands[c].method = cand_large_nd[c];
-            }
-            else if (ord_mode == ORDERING_BEST_PARALLEL && n >= 20000)
-            {
-                n_cands = 3;
-                for (c = 0; c < n_cands; ++c) cands[c].method = cand_large_amd[c];
-            }
-            else
-            {
-                int off_c = use_nd ? 0 : 1;
-                n_cands = 7 - off_c;
-                for (c = 0; c < n_cands; ++c) cands[c].method = cand_methods[off_c + c];
-            }
+            memset(&cg, 0, sizeof(cg));
+            nics_compress_sym_graph(n, sym_ap, sym_ai, &cg);
+            ord_sap  = cg.active ? cg.ap   : sym_ap;
+            ord_sai  = cg.active ? cg.ai   : sym_ai;
+            ord_n    = cg.active ? cg.n_comp : n;
+            ord_vwgt = cg.active ? cg.vwgt : NULL;
 
-            ctx->par_sym_ap = sym_ap;
-            ctx->par_sym_ai = sym_ai;
+            ctx->par_sym_ap = (_uint_t *)ord_sap;
+            ctx->par_sym_ai = (_uint_t *)ord_sai;
+            ctx->par_sym_n = ord_n;
+            ctx->par_orig_n = n;
+            ctx->par_sym_vwgt = ord_vwgt;
             ctx->par_mat_ap = ctx->a_ap;
             ctx->par_mat_ai = ctx->a_ai;
             ctx->par_dense_thresh = dense_thresh;
             /* Temporarily store col_match in row_perm_init for worker cost estimation */
             memcpy(ctx->row_perm_init, col_match, (size_t)n * sizeof(_uint_t));
-            ctx->par_order_cands = cands;
-            ctx->par_order_count = n_cands;
-            ctx->par_order_next = 0;
+            ctx->par_order_abort_nd = 0;
+            ctx->par_order_amd_done = 0;
+            ctx->par_order_amd_total = 0;
+            ctx->par_order_allow_lb_prune = 0;
+            ctx->par_order_best_fl_bits = inf_bits;
 
-            if (ord_mode == ORDERING_BEST_PARALLEL && ctx->threads_created && ctx->pool_size > 1 && n >= 256)
+            if (ord_mode == ORDERING_BEST_PARALLEL && !use_nd && n < 20000)
             {
-                ctx->active_threads = (ctx->pool_size < n_cands) ? ctx->pool_size : n_cands;
-                nics_parallel_dispatch(ctx, NICS_JOB_ORDERING);
-            }
-            else if (ord_mode == ORDERING_BEST_PARALLEL && n >= 256)
-            {
-                run_order_cands_parallel_temp(ctx, n_cands);
+                double t_s0 = nics_now_sec(), t_seed, fl_eff;
+                cands[0].method = ORDERING_AMDF;
+                nics_run_ordering_candidate(ctx, &cands[0]);
+                t_seed = nics_now_sec() - t_s0;
+                fl_eff = cands[0].pred_flops * (ctx->is_complex ? 4.0 : 1.0);
+                if (cands[0].status == NICS_OK && fl_eff < 4.0e6)
+                {
+                    n_cands = 1;
+                }
+                else
+                {
+                    int rem;
+                    if (t_seed > 0.025)
+                    {
+                        n_cands = 4;
+                        cands[1].method = ORDERING_AMO2;
+                        cands[2].method = ORDERING_AMO3;
+                        cands[3].method = ORDERING_AMO1;
+                    }
+                    else
+                    {
+                        n_cands = 6;
+                        cands[1].method = ORDERING_AMO2;
+                        cands[2].method = ORDERING_AMO3;
+                        cands[3].method = ORDERING_AMO1;
+                        cands[4].method = ORDERING_AMM;
+                        cands[5].method = ORDERING_AMD;
+                    }
+                    rem = n_cands - 1;
+                    if (cands[0].status == NICS_OK)
+                    {
+                        uint64_t sb;
+                        memcpy(&sb, &cands[0].pred_flops, sizeof(double));
+                        ctx->par_order_best_fl_bits = sb;
+                        ctx->par_order_allow_lb_prune = !use_nnz;
+                    }
+                    ctx->par_order_cands = &cands[1];
+                    ctx->par_order_count = rem;
+                    ctx->par_order_next = 0;
+                    if (ctx->threads_created && ctx->pool_size > 1 && n >= 256)
+                    {
+                        ctx->active_threads = (ctx->pool_size < rem) ? ctx->pool_size : rem;
+                        nics_parallel_dispatch(ctx, NICS_JOB_ORDERING);
+                    }
+                    else if (n >= 256)
+                    {
+                        run_order_cands_parallel_temp(ctx, rem);
+                    }
+                    else
+                    {
+                        for (c = 1; c < n_cands; ++c)
+                            nics_run_ordering_candidate(ctx, &cands[c]);
+                    }
+                }
             }
             else
             {
-                for (c = 0; c < n_cands; ++c)
-                    nics_run_ordering_candidate(ctx, &cands[c]);
+                if (ord_mode == ORDERING_BEST_PARALLEL && n >= 15000 && use_nd)
+                {
+                    n_cands = 4;
+                    for (c = 0; c < n_cands; ++c) cands[c].method = cand_large_nd[c];
+                    ctx->par_order_amd_total = 3;
+                    ctx->par_order_allow_lb_prune = !use_nnz;
+                }
+                else if (ord_mode == ORDERING_BEST_PARALLEL && n >= 20000)
+                {
+                    n_cands = 3;
+                    for (c = 0; c < n_cands; ++c) cands[c].method = cand_large_amd[c];
+                    ctx->par_order_allow_lb_prune = !use_nnz;
+                }
+                else
+                {
+                    int off_c = use_nd ? 0 : 1;
+                    n_cands = 7 - off_c;
+                    for (c = 0; c < n_cands; ++c) cands[c].method = cand_methods[off_c + c];
+                }
+
+                ctx->par_order_cands = cands;
+                ctx->par_order_count = n_cands;
+                ctx->par_order_next = 0;
+
+                if (ord_mode == ORDERING_BEST_PARALLEL && ctx->threads_created && ctx->pool_size > 1 && n >= 256)
+                {
+                    ctx->active_threads = (ctx->pool_size < n_cands) ? ctx->pool_size : n_cands;
+                    nics_parallel_dispatch(ctx, NICS_JOB_ORDERING);
+                }
+                else if (ord_mode == ORDERING_BEST_PARALLEL && n >= 256)
+                {
+                    run_order_cands_parallel_temp(ctx, n_cands);
+                }
+                else
+                {
+                    for (c = 0; c < n_cands; ++c)
+                        nics_run_ordering_candidate(ctx, &cands[c]);
+                }
             }
 
             for (c = 0; c < n_cands; ++c)
@@ -724,15 +935,26 @@ int NicsLU_Analyze(
                 }
                 else
                 {
-                    double cur_m = use_nnz ? cands[c].pred_nnz : cands[c].pred_flops;
-                    double bst_m = use_nnz ? cands[best_c].pred_nnz : cands[best_c].pred_flops;
+                    double cr = (double)cands[c].etree_height / (double)n;
+                    double br = (double)cands[best_c].etree_height / (double)n;
+                    double cur_m = use_nnz ? cands[c].pred_nnz
+                                           : ((cands[c].pred_flops >= 1.0e8 && cr > 0.22)
+                                              ? cands[c].pred_flops * (1.0 + 0.7 * (cr - 0.22))
+                                              : cands[c].pred_flops);
+                    double bst_m = use_nnz ? cands[best_c].pred_nnz
+                                           : ((cands[best_c].pred_flops >= 1.0e8 && br > 0.22)
+                                              ? cands[best_c].pred_flops * (1.0 + 0.7 * (br - 0.22))
+                                              : cands[best_c].pred_flops);
                     if (cur_m < bst_m) best_c = c;
                 }
             }
 
             if (best_c >= 0)
             {
-                memcpy(ord_perm, cands[best_c].perm, (size_t)n * sizeof(_uint_t));
+                if (cg.active)
+                    nics_expand_comp_perm(&cg, cands[best_c].perm, ord_perm);
+                else
+                    memcpy(ord_perm, cands[best_c].perm, (size_t)n * sizeof(_uint_t));
                 chosen_ord = cands[best_c].method;
                 best_etree_h = cands[best_c].etree_height;
                 best_flops = cands[best_c].pred_flops;
@@ -745,6 +967,10 @@ int NicsLU_Analyze(
             }
 
             for (c = 0; c < n_cands; ++c) free(cands[c].perm);
+            nics_free_comp_graph(&cg);
+            ctx->par_sym_n = 0;
+            ctx->par_orig_n = 0;
+            ctx->par_sym_vwgt = NULL;
         }
 
         /* Combine matching + symmetric ordering:
@@ -1003,6 +1229,12 @@ int NicsLU_Factorize(INicsLU inst, const _double_t ax[], int threads)
         /* Stability guard tripped -> disable MF and fall back to supernodal CSR / partial pivoting */
         ctx->mf_valid = 0;
         ctx->mf_dirty = 0;
+        if (!ctx->lu_l_ap || !ctx->lu_u_ap)
+        {
+            ctx->has_sym_lu = 0;
+            ctx->use_flat_lu = 0;
+            ctx->static_piv_failed = 1;
+        }
     }
 
     /* Ultra-fast Path 0.5: Two-Phase Sparse-Prefix + Dense Trailing Schur Complement LU */

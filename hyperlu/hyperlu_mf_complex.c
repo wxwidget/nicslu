@@ -888,190 +888,17 @@ static int cmf_is_b_pattern_in_u(const NicsLUContext *ctx)
     return 1;
 }
 
-int nics_mf_build_complex(NicsLUContext *ctx)
+static int cmf_build_finish(
+    NicsLUContext *ctx, NicsCMFPlan *p,
+    _uint_t *r2s, NicsCMFSN *sns, _uint_t *col_pool, _uint_t s_cnt,
+    int own_sym, _uint_t *sym_ap, _uint_t *sym_ai, size_t bnz)
 {
-    _uint_t n = ctx->n, k, s, s0;
-    _uint_t *lc_cnt = NULL, *lc_ap = NULL, *lc_ai = NULL, *cur = NULL;
-    _uint_t *r2s = NULL, *ch_cnt = NULL, *pos_map = NULL, *sc_cnt = NULL, *sc_off = NULL;
+    _uint_t n = ctx->n, k, s = s_cnt;
+    _uint_t *ch_cnt = NULL, *pos_map = NULL, *sc_cnt = NULL, *sc_off = NULL;
     _uint_t *b_r = NULL, *b_c = NULL;
     size_t *b_mp = NULL;
     double *b_scale = NULL;
     _uint_t *en_head = NULL, *en_next = NULL;
-    _uint_t *col_pool = NULL;
-    size_t col_used = 0, col_cap = 0;
-    NicsCMFSN *sns = NULL;
-    NicsCMFPlan *p = NULL;
-    _uint_t *sym_ap = NULL, *sym_ai = NULL;
-    const _uint_t *u_ap = NULL, *u_ai = NULL;
-    size_t sym_off = 0, bnz;
-    double sym_fl = ctx->stat[3];
-    int own_sym = 0;
-
-    nics_mf_free_complex(ctx);
-
-    if (!ctx->is_complex || !ctx->use_flat_lu || n < 1000)
-        return NICS_OK;
-    if (ctx->cfg[12] != 0.0 || ctx->cfg[18] > 0.0)
-        return NICS_OK;
-    if (!ctx->b_step || !ctx->b_map || !ctx->b_ap)
-        return NICS_OK;
-
-    if (cmf_is_b_pattern_in_u(ctx))
-    {
-        u_ap = ctx->lu_u_ap;
-        u_ai = ctx->lu_u_ai;
-        sym_off = (ctx->nnz_u > n) ? (ctx->nnz_u - n) : 0;
-    }
-    else
-    {
-        if (cmf_build_sym_u(ctx, &sym_ap, &sym_ai, &sym_off, &sym_fl) != NICS_OK)
-            return NICS_OK;
-        u_ap = sym_ap;
-        u_ai = sym_ai;
-        own_sym = 1;
-    }
-    if (sym_off == 0 || sym_fl < 1.5e6 || (sym_fl / (double)(sym_off + n)) < 35.0)
-    {
-        if (own_sym) { free(sym_ap); free(sym_ai); }
-        return NICS_OK;
-    }
-
-    bnz = (size_t)ctx->b_ap[n];
-
-    p = (NicsCMFPlan *)calloc(1, sizeof(NicsCMFPlan));
-    r2s = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-    sns = (NicsCMFSN *)malloc((size_t)n * sizeof(NicsCMFSN));
-    if (!p || !r2s || !sns) goto FAIL;
-    p->n = n;
-    p->n_workers = 256;
-    p->cb_stacks  = (double **)calloc(256, sizeof(double *));
-    p->cb_caps    = (size_t *)calloc(256, sizeof(size_t));
-    p->front_bufs = (double **)calloc(256, sizeof(double *));
-    p->front_caps = (size_t *)calloc(256, sizeof(size_t));
-    p->sp_updr    = (double **)calloc(256, sizeof(double *));
-    p->sp_updi    = (double **)calloc(256, sizeof(double *));
-    if (!p->cb_stacks || !p->cb_caps || !p->front_bufs || !p->front_caps || !p->sp_updr || !p->sp_updi) goto FAIL;
-
-    /* Partition steps 0..n-1 into relaxed supernodes respecting BTF blocks and etree containment */
-    _uint_t cur_blk = 0, blk_end = (ctx->btf_active && ctx->btf_ptr) ? ctx->btf_ptr[1] : n;
-    if (ctx->btf_active && ctx->btf_ptr && ctx->btf_nblocks > 0)
-    {
-        p->n_blks = ctx->btf_nblocks;
-        p->blk_f_start = (_uint_t *)malloc((size_t)p->n_blks * sizeof(_uint_t));
-        p->blk_f_end   = (_uint_t *)malloc((size_t)p->n_blks * sizeof(_uint_t));
-        if (!p->blk_f_start || !p->blk_f_end) goto FAIL;
-        p->blk_f_start[0] = 0;
-    }
-
-    {
-        _uint_t *tail_buf = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-        _uint_t *tmp_u    = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
-        col_cap = (sym_off > 0 ? sym_off + sym_off / 2U : 1024U) + 1024U;
-        col_pool = (_uint_t *)malloc(col_cap * sizeof(_uint_t));
-        if (!tail_buf || !tmp_u || !col_pool) { free(tail_buf); free(tmp_u); goto FAIL; }
-
-        s = 0; s0 = 0;
-        while (s0 < n)
-        {
-            while (ctx->btf_active && ctx->btf_ptr && s0 >= blk_end && cur_blk + 1 < ctx->btf_nblocks)
-            {
-                if (p->blk_f_end) p->blk_f_end[cur_blk] = s;
-                cur_blk++;
-                if (p->blk_f_start) p->blk_f_start[cur_blk] = s;
-                blk_end = ctx->btf_ptr[cur_blk + 1];
-            }
-            _uint_t ls0 = u_ap[s0] + 1, le0 = u_ap[s0 + 1];
-            _uint_t m_cur = (le0 > ls0) ? (le0 - ls0) : 0;
-            if (m_cur > 0) memcpy(tail_buf, u_ai + ls0, (size_t)m_cur * sizeof(_uint_t));
-
-            _uint_t s1 = s0 + 1;
-            while (s1 < blk_end)
-            {
-                _uint_t b_s = u_ap[s1] + 1, b_e = u_ap[s1 + 1];
-                _uint_t b_l = (b_e > b_s) ? (b_e - b_s) : 0;
-                const _uint_t *b_cols = u_ai + b_s;
-                int exact = (m_cur == b_l + 1) && (b_l >= 1) && (tail_buf[0] == s1) &&
-                            (memcmp(tail_buf + 1, b_cols, (size_t)b_l * sizeof(_uint_t)) == 0);
-                if (exact)
-                {
-                    if (b_l > 0) memmove(tail_buf, tail_buf + 1, (size_t)b_l * sizeof(_uint_t));
-                    m_cur = b_l;
-                    s1++;
-                    continue;
-                }
-                /* Relaxed amalgamation: merge [s0..s1) with its immediate parent s1 (or disjoint root m_cur==0) */
-                if ((s1 - s0) < 48U && (m_cur == 0 || (m_cur >= 1 && tail_buf[0] == s1)))
-                {
-                    _uint_t ia = (m_cur > 0 && tail_buf[0] == s1) ? 1U : 0U;
-                    _uint_t ib = 0, uc = 0;
-                    while (ia < m_cur && ib < b_l)
-                    {
-                        _uint_t va = tail_buf[ia], vb = b_cols[ib];
-                        if (va < vb) { tmp_u[uc++] = va; ia++; }
-                        else if (vb < va) { tmp_u[uc++] = vb; ib++; }
-                        else { tmp_u[uc++] = va; ia++; ib++; }
-                    }
-                    while (ia < m_cur) tmp_u[uc++] = tail_buf[ia++];
-                    while (ib < b_l)   tmp_u[uc++] = b_cols[ib++];
-                    {
-                        _uint_t extra_prev = (uc + 1U > m_cur) ? (uc + 1U - m_cur) : 0U;
-                        _uint_t extra_next = (uc > b_l) ? (uc - b_l) : 0U;
-                        _uint_t bs_cur = s1 - s0;
-                        _uint_t max_ep = (m_cur >> 3) + 12U;
-                        size_t max_zeros = (size_t)bs_cur * ((size_t)(m_cur >> 3) + 6U) + 192U;
-                        if (max_ep > 48U) max_ep = 48U;
-                        if (extra_next == 0 && extra_prev <= max_ep &&
-                            (size_t)bs_cur * extra_prev <= max_zeros &&
-                            (bs_cur + 1U + uc) <= 2048U)
-                        {
-                            if (uc > 0) memcpy(tail_buf, tmp_u, (size_t)uc * sizeof(_uint_t));
-                            m_cur = uc;
-                            s1++;
-                            continue;
-                        }
-                    }
-                }
-                break;
-            }
-            {
-                _uint_t bs = s1 - s0;
-                _uint_t m  = m_cur;
-                NicsCMFSN *sn = &sns[s];
-                memset(sn, 0, sizeof(*sn));
-                sn->s0 = s0; sn->bs = bs; sn->m = m;
-                _uint_t fld = (bs + m + 7U) & ~7U;
-                if (fld >= 512U && (fld & 511U) == 0U) fld += 8U;
-                sn->f_ld  = fld;
-                sn->u_ld  = bs + m;
-                sn->l_ld  = bs;
-                sn->cb_ld = (m + 7U) & ~7U;
-                sn->parent = NICS_EMPTY;
-                if (m > p->max_m) p->max_m = m;
-                if (m > 0)
-                {
-                    if (col_used + m > col_cap)
-                    {
-                        size_t ncap = col_cap * 2U;
-                        if (ncap < col_used + m) ncap = col_used + m + 1024U;
-                        _uint_t *nc = (_uint_t *)realloc(col_pool, ncap * sizeof(_uint_t));
-                        if (!nc) { free(tail_buf); free(tmp_u); goto FAIL; }
-                        col_pool = nc;
-                        col_cap = ncap;
-                    }
-                    memcpy(col_pool + col_used, tail_buf, (size_t)m * sizeof(_uint_t));
-                    sn->ch_off = (_uint_t)col_used;
-                    col_used += m;
-                }
-                for (_uint_t r = s0; r < s1; ++r) r2s[r] = s;
-                s++;
-            }
-            s0 = s1;
-        }
-        free(tail_buf);
-        free(tmp_u);
-    }
-    if (ctx->btf_active && ctx->btf_ptr && p->blk_f_end && cur_blk < p->n_blks)
-        p->blk_f_end[cur_blk] = s;
 
     p->nsn = s;
     p->sns = (NicsCMFSN *)malloc((size_t)s * sizeof(NicsCMFSN));
@@ -1447,7 +1274,6 @@ int nics_mf_build_complex(NicsLUContext *ctx)
 
 FAIL:
     if (own_sym) { free(sym_ap); free(sym_ai); }
-    free(lc_cnt); free(lc_ap); free(lc_ai); free(cur);
     if (!p || p->r2s != r2s) free(r2s);
     if (!p || p->sns != sns) free(sns);
     free(ch_cnt); free(pos_map); free(sc_cnt); free(sc_off);
@@ -1457,6 +1283,383 @@ FAIL:
     if (!p || p->b_scale != b_scale) free(b_scale);
     if (!p || p->col_pool != col_pool) free(col_pool);
     free(en_head); free(en_next);
+    if (p) { ctx->mf_plan = p; nics_mf_free_complex(ctx); }
+    return -1;
+}
+
+int nics_mf_build_complex_from_skel(NicsLUContext *ctx, const NicsSymSkel *skel)
+{
+    _uint_t n, s, s0;
+    _uint_t *r2s = NULL, *col_pool = NULL, *tail_buf = NULL, *tmp_u = NULL, *b_tmp = NULL;
+    size_t col_used = 0, col_cap = 0, sym_off, bnz;
+    NicsCMFSN *sns = NULL;
+    NicsCMFPlan *p = NULL;
+    double sym_fl;
+
+    nics_mf_free_complex(ctx);
+    if (!ctx || !skel || !ctx->is_complex || ctx->n < 1000)
+        return NICS_OK;
+    if (ctx->cfg[12] != 0.0 || ctx->cfg[18] > 0.0)
+        return NICS_OK;
+    if (!ctx->b_step || !ctx->b_map || !ctx->b_ap)
+        return NICS_OK;
+    n = ctx->n;
+    sym_off = (skel->nnz_l > n) ? (skel->nnz_l - n) : 0;
+    sym_fl = skel->tot_flops;
+    if (sym_off == 0 || sym_fl < 1.5e6 || (sym_fl / (double)(sym_off + n)) < 35.0)
+        return NICS_OK;
+
+    bnz = (size_t)ctx->b_ap[n];
+    p = (NicsCMFPlan *)calloc(1, sizeof(NicsCMFPlan));
+    r2s = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    sns = (NicsCMFSN *)malloc((size_t)n * sizeof(NicsCMFSN));
+    if (!p || !r2s || !sns) goto FAIL;
+    p->n = n;
+    p->n_workers = 256;
+    p->cb_stacks  = (double **)calloc(256, sizeof(double *));
+    p->cb_caps    = (size_t *)calloc(256, sizeof(size_t));
+    p->front_bufs = (double **)calloc(256, sizeof(double *));
+    p->front_caps = (size_t *)calloc(256, sizeof(size_t));
+    p->sp_updr    = (double **)calloc(256, sizeof(double *));
+    p->sp_updi    = (double **)calloc(256, sizeof(double *));
+    if (!p->cb_stacks || !p->cb_caps || !p->front_bufs || !p->front_caps || !p->sp_updr || !p->sp_updi) goto FAIL;
+
+    _uint_t cur_blk = 0, blk_end = (ctx->btf_active && ctx->btf_ptr) ? ctx->btf_ptr[1] : n;
+    if (ctx->btf_active && ctx->btf_ptr && ctx->btf_nblocks > 0)
+    {
+        p->n_blks = ctx->btf_nblocks;
+        p->blk_f_start = (_uint_t *)malloc((size_t)p->n_blks * sizeof(_uint_t));
+        p->blk_f_end   = (_uint_t *)malloc((size_t)p->n_blks * sizeof(_uint_t));
+        if (!p->blk_f_start || !p->blk_f_end) goto FAIL;
+        p->blk_f_start[0] = 0;
+    }
+
+    tail_buf = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    tmp_u    = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    b_tmp    = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    col_cap  = (sym_off > 0 ? sym_off + sym_off / 2U : 1024U) + 1024U;
+    col_pool = (_uint_t *)malloc(col_cap * sizeof(_uint_t));
+    if (!tail_buf || !tmp_u || !b_tmp || !col_pool) goto FAIL;
+
+    s = 0; s0 = 0;
+    while (s0 < n)
+    {
+        while (ctx->btf_active && ctx->btf_ptr && s0 >= blk_end && cur_blk + 1 < ctx->btf_nblocks)
+        {
+            if (p->blk_f_end) p->blk_f_end[cur_blk] = s;
+            cur_blk++;
+            if (p->blk_f_start) p->blk_f_start[cur_blk] = s;
+            blk_end = ctx->btf_ptr[cur_blk + 1];
+        }
+        _uint_t cur_es = skel->r2s[s0];
+        _uint_t es_end = skel->s0[cur_es] + skel->bs[cur_es];
+        _uint_t es_m   = skel->m[cur_es];
+        _uint_t rem0   = es_end - s0 - 1U;
+        _uint_t m_cur  = rem0 + es_m;
+        for (_uint_t q = 0; q < rem0; ++q) tail_buf[q] = s0 + 1U + q;
+        if (es_m > 0) memcpy(tail_buf + rem0, skel->cols_pool + skel->cols_off[cur_es], (size_t)es_m * sizeof(_uint_t));
+
+        _uint_t s1 = s0 + 1U;
+        while (s1 < blk_end)
+        {
+            if (skel->r2s[s1] == cur_es)
+            {
+                _uint_t stop = (es_end < blk_end) ? es_end : blk_end;
+                _uint_t adv = stop - s1;
+                if (m_cur > adv) memmove(tail_buf, tail_buf + adv, (size_t)(m_cur - adv) * sizeof(_uint_t));
+                m_cur = (m_cur > adv) ? (m_cur - adv) : 0;
+                s1 = stop;
+                continue;
+            }
+            _uint_t es_n = skel->r2s[s1];
+            _uint_t en_end = skel->s0[es_n] + skel->bs[es_n];
+            _uint_t en_m   = skel->m[es_n];
+            _uint_t rem_n  = en_end - s1 - 1U;
+            _uint_t b_l    = rem_n + en_m;
+            for (_uint_t q = 0; q < rem_n; ++q) b_tmp[q] = s1 + 1U + q;
+            if (en_m > 0) memcpy(b_tmp + rem_n, skel->cols_pool + skel->cols_off[es_n], (size_t)en_m * sizeof(_uint_t));
+
+            int exact = (m_cur == b_l + 1U) && (b_l >= 1U) && (tail_buf[0] == s1) &&
+                        (memcmp(tail_buf + 1, b_tmp, (size_t)b_l * sizeof(_uint_t)) == 0);
+            if (exact)
+            {
+                if (b_l > 0) memmove(tail_buf, tail_buf + 1, (size_t)b_l * sizeof(_uint_t));
+                m_cur = b_l;
+                cur_es = es_n;
+                es_end = en_end;
+                s1++;
+                continue;
+            }
+            if ((s1 - s0) < 48U && (m_cur == 0 || (m_cur >= 1 && tail_buf[0] == s1)))
+            {
+                _uint_t ia = (m_cur > 0 && tail_buf[0] == s1) ? 1U : 0U;
+                _uint_t ib = 0, uc = 0;
+                while (ia < m_cur && ib < b_l)
+                {
+                    _uint_t va = tail_buf[ia], vb = b_tmp[ib];
+                    if (va < vb) { tmp_u[uc++] = va; ia++; }
+                    else if (vb < va) { tmp_u[uc++] = vb; ib++; }
+                    else { tmp_u[uc++] = va; ia++; ib++; }
+                }
+                while (ia < m_cur) tmp_u[uc++] = tail_buf[ia++];
+                while (ib < b_l)   tmp_u[uc++] = b_tmp[ib++];
+                {
+                    _uint_t extra_prev = (uc + 1U > m_cur) ? (uc + 1U - m_cur) : 0U;
+                    _uint_t extra_next = (uc > b_l) ? (uc - b_l) : 0U;
+                    _uint_t bs_cur = s1 - s0;
+                    _uint_t max_ep = (m_cur >> 3) + 12U;
+                    size_t max_zeros = (size_t)bs_cur * ((size_t)(m_cur >> 3) + 6U) + 192U;
+                    if (max_ep > 48U) max_ep = 48U;
+                    if (extra_next == 0 && extra_prev <= max_ep &&
+                        (size_t)bs_cur * extra_prev <= max_zeros &&
+                        (bs_cur + 1U + uc) <= 2048U)
+                    {
+                        if (uc > 0) memcpy(tail_buf, tmp_u, (size_t)uc * sizeof(_uint_t));
+                        m_cur = uc;
+                        cur_es = es_n;
+                        es_end = en_end;
+                        s1++;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        {
+            _uint_t bs = s1 - s0;
+            _uint_t m  = m_cur;
+            NicsCMFSN *sn = &sns[s];
+            memset(sn, 0, sizeof(*sn));
+            sn->s0 = s0; sn->bs = bs; sn->m = m;
+            _uint_t fld = (bs + m + 7U) & ~7U;
+            if (fld >= 512U && (fld & 511U) == 0U) fld += 8U;
+            sn->f_ld  = fld;
+            sn->u_ld  = bs + m;
+            sn->l_ld  = bs;
+            sn->cb_ld = (m + 7U) & ~7U;
+            sn->parent = NICS_EMPTY;
+            if (m > p->max_m) p->max_m = m;
+            if (m > 0)
+            {
+                if (col_used + m > col_cap)
+                {
+                    size_t ncap = col_cap * 2U;
+                    if (ncap < col_used + m) ncap = col_used + m + 1024U;
+                    _uint_t *nc = (_uint_t *)realloc(col_pool, ncap * sizeof(_uint_t));
+                    if (!nc) goto FAIL;
+                    col_pool = nc;
+                    col_cap = ncap;
+                }
+                memcpy(col_pool + col_used, tail_buf, (size_t)m * sizeof(_uint_t));
+                sn->ch_off = (_uint_t)col_used;
+                col_used += m;
+            }
+            for (_uint_t r = s0; r < s1; ++r) r2s[r] = s;
+            s++;
+        }
+        s0 = s1;
+    }
+    free(tail_buf); free(tmp_u); free(b_tmp);
+    tail_buf = tmp_u = b_tmp = NULL;
+    if (ctx->btf_active && ctx->btf_ptr && p->blk_f_end && cur_blk < p->n_blks)
+        p->blk_f_end[cur_blk] = s;
+
+    (void)cmf_build_finish(ctx, p, r2s, sns, col_pool, s, 0, NULL, NULL, bnz);
+    return NICS_OK;
+
+FAIL:
+    free(tail_buf); free(tmp_u); free(b_tmp);
+    free(r2s); free(sns); free(col_pool);
+    if (p) { ctx->mf_plan = p; nics_mf_free_complex(ctx); }
+    return NICS_OK;
+}
+
+int nics_mf_build_complex(NicsLUContext *ctx)
+{
+    _uint_t n = ctx->n, s, s0;
+    _uint_t *r2s = NULL;
+    _uint_t *col_pool = NULL;
+    size_t col_used = 0, col_cap = 0;
+    NicsCMFSN *sns = NULL;
+    NicsCMFPlan *p = NULL;
+    _uint_t *sym_ap = NULL, *sym_ai = NULL;
+    const _uint_t *u_ap = NULL, *u_ai = NULL;
+    size_t sym_off = 0, bnz;
+    double sym_fl = ctx->stat[3];
+    int own_sym = 0;
+
+    nics_mf_free_complex(ctx);
+
+    if (!ctx->is_complex || !ctx->use_flat_lu || n < 1000)
+        return NICS_OK;
+    if (ctx->cfg[12] != 0.0 || ctx->cfg[18] > 0.0)
+        return NICS_OK;
+    if (!ctx->b_step || !ctx->b_map || !ctx->b_ap)
+        return NICS_OK;
+
+    if (cmf_is_b_pattern_in_u(ctx))
+    {
+        u_ap = ctx->lu_u_ap;
+        u_ai = ctx->lu_u_ai;
+        sym_off = (ctx->nnz_u > n) ? (ctx->nnz_u - n) : 0;
+    }
+    else
+    {
+        if (cmf_build_sym_u(ctx, &sym_ap, &sym_ai, &sym_off, &sym_fl) != NICS_OK)
+            return NICS_OK;
+        u_ap = sym_ap;
+        u_ai = sym_ai;
+        own_sym = 1;
+    }
+    if (sym_off == 0 || sym_fl < 1.5e6 || (sym_fl / (double)(sym_off + n)) < 35.0)
+    {
+        if (own_sym) { free(sym_ap); free(sym_ai); }
+        return NICS_OK;
+    }
+
+    bnz = (size_t)ctx->b_ap[n];
+
+    p = (NicsCMFPlan *)calloc(1, sizeof(NicsCMFPlan));
+    r2s = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    sns = (NicsCMFSN *)malloc((size_t)n * sizeof(NicsCMFSN));
+    if (!p || !r2s || !sns) goto FAIL;
+    p->n = n;
+    p->n_workers = 256;
+    p->cb_stacks  = (double **)calloc(256, sizeof(double *));
+    p->cb_caps    = (size_t *)calloc(256, sizeof(size_t));
+    p->front_bufs = (double **)calloc(256, sizeof(double *));
+    p->front_caps = (size_t *)calloc(256, sizeof(size_t));
+    p->sp_updr    = (double **)calloc(256, sizeof(double *));
+    p->sp_updi    = (double **)calloc(256, sizeof(double *));
+    if (!p->cb_stacks || !p->cb_caps || !p->front_bufs || !p->front_caps || !p->sp_updr || !p->sp_updi) goto FAIL;
+
+    /* Partition steps 0..n-1 into relaxed supernodes respecting BTF blocks and etree containment */
+    _uint_t cur_blk = 0, blk_end = (ctx->btf_active && ctx->btf_ptr) ? ctx->btf_ptr[1] : n;
+    if (ctx->btf_active && ctx->btf_ptr && ctx->btf_nblocks > 0)
+    {
+        p->n_blks = ctx->btf_nblocks;
+        p->blk_f_start = (_uint_t *)malloc((size_t)p->n_blks * sizeof(_uint_t));
+        p->blk_f_end   = (_uint_t *)malloc((size_t)p->n_blks * sizeof(_uint_t));
+        if (!p->blk_f_start || !p->blk_f_end) goto FAIL;
+        p->blk_f_start[0] = 0;
+    }
+
+    {
+        _uint_t *tail_buf = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+        _uint_t *tmp_u    = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+        col_cap = (sym_off > 0 ? sym_off + sym_off / 2U : 1024U) + 1024U;
+        col_pool = (_uint_t *)malloc(col_cap * sizeof(_uint_t));
+        if (!tail_buf || !tmp_u || !col_pool) { free(tail_buf); free(tmp_u); goto FAIL; }
+
+        s = 0; s0 = 0;
+        while (s0 < n)
+        {
+            while (ctx->btf_active && ctx->btf_ptr && s0 >= blk_end && cur_blk + 1 < ctx->btf_nblocks)
+            {
+                if (p->blk_f_end) p->blk_f_end[cur_blk] = s;
+                cur_blk++;
+                if (p->blk_f_start) p->blk_f_start[cur_blk] = s;
+                blk_end = ctx->btf_ptr[cur_blk + 1];
+            }
+            _uint_t ls0 = u_ap[s0] + 1, le0 = u_ap[s0 + 1];
+            _uint_t m_cur = (le0 > ls0) ? (le0 - ls0) : 0;
+            if (m_cur > 0) memcpy(tail_buf, u_ai + ls0, (size_t)m_cur * sizeof(_uint_t));
+
+            _uint_t s1 = s0 + 1;
+            while (s1 < blk_end)
+            {
+                _uint_t b_s = u_ap[s1] + 1, b_e = u_ap[s1 + 1];
+                _uint_t b_l = (b_e > b_s) ? (b_e - b_s) : 0;
+                const _uint_t *b_cols = u_ai + b_s;
+                int exact = (m_cur == b_l + 1) && (b_l >= 1) && (tail_buf[0] == s1) &&
+                            (memcmp(tail_buf + 1, b_cols, (size_t)b_l * sizeof(_uint_t)) == 0);
+                if (exact)
+                {
+                    if (b_l > 0) memmove(tail_buf, tail_buf + 1, (size_t)b_l * sizeof(_uint_t));
+                    m_cur = b_l;
+                    s1++;
+                    continue;
+                }
+                /* Relaxed amalgamation: merge [s0..s1) with its immediate parent s1 (or disjoint root m_cur==0) */
+                if ((s1 - s0) < 48U && (m_cur == 0 || (m_cur >= 1 && tail_buf[0] == s1)))
+                {
+                    _uint_t ia = (m_cur > 0 && tail_buf[0] == s1) ? 1U : 0U;
+                    _uint_t ib = 0, uc = 0;
+                    while (ia < m_cur && ib < b_l)
+                    {
+                        _uint_t va = tail_buf[ia], vb = b_cols[ib];
+                        if (va < vb) { tmp_u[uc++] = va; ia++; }
+                        else if (vb < va) { tmp_u[uc++] = vb; ib++; }
+                        else { tmp_u[uc++] = va; ia++; ib++; }
+                    }
+                    while (ia < m_cur) tmp_u[uc++] = tail_buf[ia++];
+                    while (ib < b_l)   tmp_u[uc++] = b_cols[ib++];
+                    {
+                        _uint_t extra_prev = (uc + 1U > m_cur) ? (uc + 1U - m_cur) : 0U;
+                        _uint_t extra_next = (uc > b_l) ? (uc - b_l) : 0U;
+                        _uint_t bs_cur = s1 - s0;
+                        _uint_t max_ep = (m_cur >> 3) + 12U;
+                        size_t max_zeros = (size_t)bs_cur * ((size_t)(m_cur >> 3) + 6U) + 192U;
+                        if (max_ep > 48U) max_ep = 48U;
+                        if (extra_next == 0 && extra_prev <= max_ep &&
+                            (size_t)bs_cur * extra_prev <= max_zeros &&
+                            (bs_cur + 1U + uc) <= 2048U)
+                        {
+                            if (uc > 0) memcpy(tail_buf, tmp_u, (size_t)uc * sizeof(_uint_t));
+                            m_cur = uc;
+                            s1++;
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+            {
+                _uint_t bs = s1 - s0;
+                _uint_t m  = m_cur;
+                NicsCMFSN *sn = &sns[s];
+                memset(sn, 0, sizeof(*sn));
+                sn->s0 = s0; sn->bs = bs; sn->m = m;
+                _uint_t fld = (bs + m + 7U) & ~7U;
+                if (fld >= 512U && (fld & 511U) == 0U) fld += 8U;
+                sn->f_ld  = fld;
+                sn->u_ld  = bs + m;
+                sn->l_ld  = bs;
+                sn->cb_ld = (m + 7U) & ~7U;
+                sn->parent = NICS_EMPTY;
+                if (m > p->max_m) p->max_m = m;
+                if (m > 0)
+                {
+                    if (col_used + m > col_cap)
+                    {
+                        size_t ncap = col_cap * 2U;
+                        if (ncap < col_used + m) ncap = col_used + m + 1024U;
+                        _uint_t *nc = (_uint_t *)realloc(col_pool, ncap * sizeof(_uint_t));
+                        if (!nc) { free(tail_buf); free(tmp_u); goto FAIL; }
+                        col_pool = nc;
+                        col_cap = ncap;
+                    }
+                    memcpy(col_pool + col_used, tail_buf, (size_t)m * sizeof(_uint_t));
+                    sn->ch_off = (_uint_t)col_used;
+                    col_used += m;
+                }
+                for (_uint_t r = s0; r < s1; ++r) r2s[r] = s;
+                s++;
+            }
+            s0 = s1;
+        }
+        free(tail_buf);
+        free(tmp_u);
+    }
+    if (ctx->btf_active && ctx->btf_ptr && p->blk_f_end && cur_blk < p->n_blks)
+        p->blk_f_end[cur_blk] = s;
+
+    (void)cmf_build_finish(ctx, p, r2s, sns, col_pool, s, own_sym, sym_ap, sym_ai, bnz);
+    return NICS_OK;
+
+FAIL:
+    if (own_sym) { free(sym_ap); free(sym_ai); }
+    free(r2s); free(sns); free(col_pool);
     if (p) { ctx->mf_plan = p; nics_mf_free_complex(ctx); }
     return NICS_OK;
 }
@@ -3943,7 +4146,14 @@ void nics_mf_sync_complex_to_flat(NicsLUContext *ctx)
 {
     NicsCMFPlan *p = (NicsCMFPlan *)ctx->mf_plan;
     _uint_t s;
-    if (!p || !ctx->mf_dirty || !ctx->use_flat_lu) return;
+    if (!p || !ctx->use_flat_lu) return;
+    if (!ctx->mf_dirty && ctx->lu_l_ap && ctx->lu_u_ap && ctx->lu_l_ai && ctx->lu_u_ai && ctx->lu_l_ax && ctx->lu_u_ax)
+        return;
+
+    if (!ctx->lu_l_ap || !ctx->lu_u_ap || !ctx->lu_l_ai || !ctx->lu_u_ai || !ctx->lu_l_ax || !ctx->lu_u_ax)
+    {
+        if (nics_materialize_sym_flat_pattern(ctx) != NICS_OK) return;
+    }
 
     for (s = 0; s < p->nsn; ++s)
     {

@@ -943,7 +943,8 @@ int NicsLU_ConditionNumber(INicsLU inst, const _double_t ax[], _double_t *cond)
     if (!ax) return NICS_ERR_ARGUMENT;
     if (!ctx->analyzed) return NICS_ERR_NOT_ANALYZED;
     if (!ctx->factorized || !ctx->use_flat_lu) return NICS_ERR_NOT_FACTORIZED;
-    if (ctx->mf_dirty) { if (ctx->is_complex) nics_mf_sync_complex_to_flat(ctx); else if (ctx->mf_is_ext) nics_mf_sync_real_ext_to_flat(ctx); else nics_mf_sync_to_flat_lu(ctx); }
+    if (ctx->mf_valid && (ctx->mf_dirty || !ctx->lu_l_ap || !ctx->lu_u_ap)) { if (ctx->is_complex) nics_mf_sync_complex_to_flat(ctx); else if (ctx->mf_is_ext) nics_mf_sync_real_ext_to_flat(ctx); else nics_mf_sync_to_flat_lu(ctx); }
+    if (!ctx->lu_l_ap || !ctx->lu_u_ap) return NICS_ERR_OOM;
     if (ctx->sn_dirty) nics_sync_sn_to_flat_u(ctx);
     n = ctx->n;
     if (n == 0) { *cond = 1.0; return NICS_OK; }
@@ -1054,7 +1055,8 @@ int NicsLU_Determinant(INicsLU inst, _double_t *det_coef, _double_t *det_expn)
 
     if (!ctx || !det_coef || !det_expn) return NICS_ERR_ARGUMENT;
     if (!ctx->factorized || !ctx->use_flat_lu) return NICS_ERR_NOT_FACTORIZED;
-    if (ctx->mf_dirty) { if (ctx->is_complex) nics_mf_sync_complex_to_flat(ctx); else if (ctx->mf_is_ext) nics_mf_sync_real_ext_to_flat(ctx); else nics_mf_sync_to_flat_lu(ctx); }
+    if (ctx->mf_valid && (ctx->mf_dirty || !ctx->lu_l_ap || !ctx->lu_u_ap)) { if (ctx->is_complex) nics_mf_sync_complex_to_flat(ctx); else if (ctx->mf_is_ext) nics_mf_sync_real_ext_to_flat(ctx); else nics_mf_sync_to_flat_lu(ctx); }
+    if (!ctx->lu_l_ap || !ctx->lu_u_ap) return NICS_ERR_OOM;
     if (ctx->sn_dirty) nics_sync_sn_to_flat_u(ctx);
     n = ctx->n;
     if (n == 0)
@@ -1256,7 +1258,8 @@ int NicsLU_GetFactors(
 
     if (!ctx) return NICS_ERR_INVALID_HANDLE;
     if (!ctx->factorized || !ctx->use_flat_lu) return NICS_ERR_NOT_FACTORIZED;
-    if (ctx->mf_dirty) { if (ctx->is_complex) nics_mf_sync_complex_to_flat(ctx); else if (ctx->mf_is_ext) nics_mf_sync_real_ext_to_flat(ctx); else nics_mf_sync_to_flat_lu(ctx); }
+    if (ctx->mf_valid && (ctx->mf_dirty || !ctx->lu_l_ap || !ctx->lu_u_ap)) { if (ctx->is_complex) nics_mf_sync_complex_to_flat(ctx); else if (ctx->mf_is_ext) nics_mf_sync_real_ext_to_flat(ctx); else nics_mf_sync_to_flat_lu(ctx); }
+    if (!ctx->lu_l_ap || !ctx->lu_u_ap) return NICS_ERR_OOM;
     if (ctx->sn_dirty) nics_sync_sn_to_flat_u(ctx);
     n = ctx->n;
 
@@ -1387,8 +1390,10 @@ int NicsLU_DrawFactors(INicsLU inst, const char file[], int size)
     if (!ctx) return NICS_ERR_INVALID_HANDLE;
     if (!file) return NICS_ERR_ARGUMENT;
     if (!ctx->factorized || !ctx->use_flat_lu) return NICS_ERR_NOT_FACTORIZED;
+    if (ctx->mf_valid && (ctx->mf_dirty || !ctx->lu_l_ap || !ctx->lu_u_ap)) { if (ctx->is_complex) nics_mf_sync_complex_to_flat(ctx); else if (ctx->mf_is_ext) nics_mf_sync_real_ext_to_flat(ctx); else nics_mf_sync_to_flat_lu(ctx); }
+    if (!ctx->lu_l_ap || !ctx->lu_u_ap) return NICS_ERR_OOM;
     n = ctx->n;
-    tot = ctx->nnz_l + ctx->nnz_u - n; /* L strict + U (with diag) */
+    tot = (size_t)ctx->lu_l_ap[n] + (size_t)ctx->lu_u_ap[n]; /* L strict + U (with diag) */
 
     ap = (_uint_t *)malloc(((size_t)n + 1) * sizeof(_uint_t));
     ai = (_uint_t *)malloc((tot ? tot : 1) * sizeof(_uint_t));

@@ -992,13 +992,548 @@ static void sort_uint_asc(_uint_t *a, _uint_t len)
     sort_uint_qsort(a, 0, (_int_t)len - 1);
 }
 
+static void sym_free_skel(NicsSymSkel *sk)
+{
+    free(sk->s0); free(sk->bs); free(sk->m); free(sk->r2s);
+    free(sk->cols_off); free(sk->cols_pool);
+    memset(sk, 0, sizeof(*sk));
+}
+
+static int sym_is_postordered(_uint_t n, const _uint_t *etree)
+{
+    _uint_t k, root_exp = 0;
+    _uint_t *sub_sz, *expect;
+    int ok = 1;
+    if (n == 0) return 1;
+    sub_sz = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    expect = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    if (!sub_sz || !expect) { free(sub_sz); free(expect); return 0; }
+    for (k = 0; k < n; ++k) sub_sz[k] = 1U;
+    for (k = 0; k < n; ++k)
+    {
+        _uint_t p = etree[k];
+        if (p != NICS_EMPTY)
+        {
+            if (p <= k || p >= n) { ok = 0; break; }
+            sub_sz[p] += sub_sz[k];
+        }
+    }
+    if (ok)
+    {
+        for (k = 0; k < n; ++k)
+        {
+            if (sub_sz[k] > k + 1U) { ok = 0; break; }
+            expect[k] = k + 1U - sub_sz[k];
+        }
+    }
+    if (ok)
+    {
+        for (k = 0; k < n; ++k)
+        {
+            _uint_t start = k + 1U - sub_sz[k];
+            _uint_t p = etree[k];
+            if (p == NICS_EMPTY)
+            {
+                if (start != root_exp) { ok = 0; break; }
+                root_exp = k + 1U;
+            }
+            else
+            {
+                if (start != expect[p]) { ok = 0; break; }
+                expect[p] = k + 1U;
+            }
+        }
+        if (ok && root_exp != n) ok = 0;
+        if (ok)
+        {
+            for (k = 0; k < n; ++k)
+                if (expect[k] != k) { ok = 0; break; }
+        }
+    }
+    free(sub_sz);
+    free(expect);
+    return ok;
+}
+
+static int sym_build_skel(
+    NicsLUContext *ctx,
+    const _uint_t *etree,
+    int has_mismatch,
+    NicsSymSkel *skel)
+{
+    _uint_t n = ctx->n, k, s, s0, mark = 1U;
+    _uint_t *lo_ap = NULL, *lo_ai = NULL, *lo_cnt = NULL;
+    _uint_t *anc = NULL, *first = NULL, *maxf = NULL, *prevl = NULL, *col_cnt = NULL;
+    _int_t *delta = NULL;
+    _uint_t *sn_par = NULL, *ch_cnt = NULL, *ch_off = NULL, *children = NULL, *flag = NULL;
+    size_t nnz_l = 0, tot_m = 0, off_sum = 0;
+    double tot_flops = 0.0;
+    int eligible = 0;
+
+    memset(skel, 0, sizeof(*skel));
+    if (n < 400U || !sym_is_postordered(n, etree)) return 0;
+
+    if (has_mismatch)
+    {
+        lo_cnt = (_uint_t *)calloc((size_t)n, sizeof(_uint_t));
+        lo_ap  = (_uint_t *)malloc(((size_t)n + 1U) * sizeof(_uint_t));
+        if (!lo_cnt || !lo_ap) goto SKEL_FAIL;
+        for (k = 0; k < n; ++k)
+        {
+            for (_uint_t p = ctx->b_ap[k]; p < ctx->b_ap[k + 1U]; ++p)
+            {
+                _uint_t sc = ctx->col_to_step[ctx->b_ai[p]];
+                if (sc < k) lo_cnt[sc]++;
+            }
+        }
+        lo_ap[0] = 0;
+        for (k = 0; k < n; ++k) { lo_ap[k + 1U] = lo_ap[k] + lo_cnt[k]; lo_cnt[k] = lo_ap[k]; }
+        lo_ai = (_uint_t *)malloc((lo_ap[n] ? lo_ap[n] : 1U) * sizeof(_uint_t));
+        if (!lo_ai) goto SKEL_FAIL;
+        for (k = 0; k < n; ++k)
+        {
+            for (_uint_t p = ctx->b_ap[k]; p < ctx->b_ap[k + 1U]; ++p)
+            {
+                _uint_t sc = ctx->col_to_step[ctx->b_ai[p]];
+                if (sc < k) lo_ai[lo_cnt[sc]++] = k;
+            }
+        }
+        free(lo_cnt); lo_cnt = NULL;
+    }
+
+    anc     = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    first   = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    maxf    = (_uint_t *)calloc((size_t)n, sizeof(_uint_t));
+    prevl   = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    delta   = (_int_t *)calloc((size_t)n, sizeof(_int_t));
+    col_cnt = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    if (!anc || !first || !maxf || !prevl || !delta || !col_cnt) goto SKEL_FAIL;
+
+    for (k = 0; k < n; ++k) { anc[k] = k; first[k] = NICS_EMPTY; prevl[k] = NICS_EMPTY; }
+    for (k = 0; k < n; ++k)
+    {
+        _uint_t u = k;
+        delta[k] = (first[k] == NICS_EMPTY) ? 1 : 0;
+        for (; u != NICS_EMPTY && first[u] == NICS_EMPTY; u = etree[u])
+            first[u] = k;
+    }
+    for (k = 0; k < n; ++k)
+    {
+        _uint_t par = etree[k];
+        if (par != NICS_EMPTY) delta[par]--;
+        for (_uint_t p = ctx->b_ap[k]; p < ctx->b_ap[k + 1U]; ++p)
+        {
+            _uint_t j = ctx->col_to_step[ctx->b_ai[p]];
+            if (j > k)
+            {
+                if (prevl[j] == NICS_EMPTY || first[k] > maxf[j])
+                {
+                    delta[k]++;
+                    if (prevl[j] != NICS_EMPTY)
+                    {
+                        _uint_t q = prevl[j];
+                        while (anc[q] != q) { anc[q] = anc[anc[q]]; q = anc[q]; }
+                        delta[q]--;
+                    }
+                    maxf[j] = first[k];
+                    prevl[j] = k;
+                }
+            }
+        }
+        if (has_mismatch)
+        {
+            for (_uint_t p = lo_ap[k]; p < lo_ap[k + 1U]; ++p)
+            {
+                _uint_t j = lo_ai[p];
+                if (prevl[j] == NICS_EMPTY || first[k] > maxf[j])
+                {
+                    delta[k]++;
+                    if (prevl[j] != NICS_EMPTY)
+                    {
+                        _uint_t q = prevl[j];
+                        while (anc[q] != q) { anc[q] = anc[anc[q]]; q = anc[q]; }
+                        delta[q]--;
+                    }
+                    maxf[j] = first[k];
+                    prevl[j] = k;
+                }
+            }
+        }
+        if (par != NICS_EMPTY) anc[k] = par;
+    }
+    for (k = 0; k < n; ++k)
+    {
+        _int_t c = delta[k];
+        _uint_t par = etree[k];
+        if (c < 1) c = 1;
+        col_cnt[k] = (_uint_t)c;
+        if (par != NICS_EMPTY) delta[par] += delta[k];
+        nnz_l += (size_t)c;
+        if (c > 1)
+        {
+            double off = (double)(c - 1);
+            off_sum += (size_t)(c - 1);
+            tot_flops += 2.0 * off * off;
+        }
+    }
+    free(anc); free(first); free(maxf); free(prevl); free(delta);
+    anc = first = maxf = prevl = NULL; delta = NULL;
+
+    if (off_sum == 0 || nnz_l > 120000000ULL) goto SKEL_FAIL;
+    if (ctx->is_complex)
+    {
+        if (n >= 1000U && tot_flops >= 1.5e6 && (tot_flops / (double)nnz_l) >= 35.0)
+            eligible = 1;
+    }
+    else
+    {
+        if (!ctx->btf_active && n >= 512U && !ctx->has_static_scale &&
+            tot_flops >= 1.5e7 && (tot_flops / (2.0 * (double)off_sum)) >= 30.0)
+            eligible = 1;
+        else if (n >= 400U && tot_flops >= 1.4e6 &&
+                 (tot_flops / (2.0 * (double)off_sum + (double)n)) >= 25.0 &&
+                 !(tot_flops < 2.0e6 && (tot_flops / (2.0 * (double)off_sum + (double)n)) < 40.0))
+            eligible = 1;
+    }
+    if (!eligible) goto SKEL_FAIL;
+
+    /* Partition [0..n) into exact fundamental supernodes respecting BTF boundaries */
+    skel->n = n;
+    skel->nnz_l = nnz_l;
+    skel->tot_flops = tot_flops;
+    skel->s0       = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    skel->bs       = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    skel->m        = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    skel->r2s      = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    skel->cols_off = (_uint_t *)malloc(((size_t)n + 1U) * sizeof(_uint_t));
+    if (!skel->s0 || !skel->bs || !skel->m || !skel->r2s || !skel->cols_off) goto SKEL_FAIL;
+
+    {
+        _uint_t cur_blk = 0, blk_end = (ctx->btf_active && ctx->btf_ptr) ? ctx->btf_ptr[1] : n;
+        _uint_t nsn = 0;
+        s0 = 0;
+        while (s0 < n)
+        {
+            while (ctx->btf_active && ctx->btf_ptr && s0 >= blk_end && cur_blk + 1U < ctx->btf_nblocks)
+            {
+                cur_blk++;
+                blk_end = ctx->btf_ptr[cur_blk + 1U];
+            }
+            _uint_t s1 = s0 + 1U;
+            while (s1 < blk_end && etree[s1 - 1U] == s1 && col_cnt[s1 - 1U] == col_cnt[s1] + 1U)
+                s1++;
+            _uint_t ms = (col_cnt[s1 - 1U] > 1U) ? (col_cnt[s1 - 1U] - 1U) : 0U;
+            skel->s0[nsn] = s0;
+            skel->bs[nsn] = s1 - s0;
+            skel->m[nsn]  = ms;
+            skel->cols_off[nsn] = (_uint_t)tot_m;
+            tot_m += (size_t)ms;
+            if (tot_m > 0xFFFFFFFFULL) goto SKEL_FAIL;
+            for (k = s0; k < s1; ++k) skel->r2s[k] = nsn;
+            nsn++;
+            s0 = s1;
+        }
+        skel->nsn = nsn;
+        skel->cols_off[nsn] = (_uint_t)tot_m;
+    }
+    free(col_cnt); col_cnt = NULL;
+
+    sn_par   = (_uint_t *)malloc((size_t)skel->nsn * sizeof(_uint_t));
+    ch_cnt   = (_uint_t *)calloc((size_t)skel->nsn, sizeof(_uint_t));
+    ch_off   = (_uint_t *)malloc(((size_t)skel->nsn + 1U) * sizeof(_uint_t));
+    flag     = (_uint_t *)calloc((size_t)n, sizeof(_uint_t));
+    skel->cols_pool = (_uint_t *)malloc((tot_m ? tot_m : 1U) * sizeof(_uint_t));
+    if (!sn_par || !ch_cnt || !ch_off || !flag || !skel->cols_pool) goto SKEL_FAIL;
+
+    for (s = 0; s < skel->nsn; ++s)
+    {
+        if (skel->m[s] > 0U)
+        {
+            _uint_t last = skel->s0[s] + skel->bs[s] - 1U;
+            _uint_t ep = etree[last];
+            if (ep == NICS_EMPTY || ep <= last || ep >= n) goto SKEL_FAIL;
+            sn_par[s] = skel->r2s[ep];
+            ch_cnt[sn_par[s]]++;
+        }
+        else sn_par[s] = NICS_EMPTY;
+    }
+    ch_off[0] = 0;
+    for (s = 0; s < skel->nsn; ++s) { ch_off[s + 1U] = ch_off[s] + ch_cnt[s]; ch_cnt[s] = ch_off[s]; }
+    children = (_uint_t *)malloc((ch_off[skel->nsn] ? ch_off[skel->nsn] : 1U) * sizeof(_uint_t));
+    if (!children) goto SKEL_FAIL;
+    for (s = 0; s < skel->nsn; ++s)
+        if (sn_par[s] != NICS_EMPTY) children[ch_cnt[sn_par[s]]++] = s;
+
+    for (s = 0; s < skel->nsn; ++s)
+    {
+        _uint_t ss0 = skel->s0[s], ss1 = ss0 + skel->bs[s], ms = skel->m[s];
+        _uint_t *dst = skel->cols_pool + skel->cols_off[s];
+        _uint_t cnt = 0;
+        mark++;
+        if (mark >= (_uint_t)0x70000000U) { memset(flag, 0, (size_t)n * sizeof(_uint_t)); mark = 1U; }
+        for (k = ss0; k < ss1; ++k)
+        {
+            for (_uint_t p = ctx->b_ap[k]; p < ctx->b_ap[k + 1U]; ++p)
+            {
+                _uint_t j = ctx->col_to_step[ctx->b_ai[p]];
+                if (j >= ss1 && flag[j] != mark)
+                {
+                    if (cnt >= ms) goto SKEL_FAIL;
+                    flag[j] = mark;
+                    dst[cnt++] = j;
+                }
+            }
+            if (has_mismatch)
+            {
+                for (_uint_t p = lo_ap[k]; p < lo_ap[k + 1U]; ++p)
+                {
+                    _uint_t j = lo_ai[p];
+                    if (j >= ss1 && flag[j] != mark)
+                    {
+                        if (cnt >= ms) goto SKEL_FAIL;
+                        flag[j] = mark;
+                        dst[cnt++] = j;
+                    }
+                }
+            }
+        }
+        for (_uint_t cp = ch_off[s]; cp < ch_off[s + 1U]; ++cp)
+        {
+            _uint_t ch = children[cp];
+            const _uint_t *ccols = skel->cols_pool + skel->cols_off[ch];
+            _uint_t cm = skel->m[ch];
+            for (_uint_t q = 0; q < cm; ++q)
+            {
+                _uint_t j = ccols[q];
+                if (j >= ss1 && flag[j] != mark)
+                {
+                    if (cnt >= ms) goto SKEL_FAIL;
+                    flag[j] = mark;
+                    dst[cnt++] = j;
+                }
+            }
+        }
+        if (cnt != ms) goto SKEL_FAIL;
+        if (cnt > 1U) sort_uint_asc(dst, cnt);
+    }
+
+    free(lo_ap); free(lo_ai);
+    free(sn_par); free(ch_cnt); free(ch_off); free(children); free(flag);
+    return 1;
+
+SKEL_FAIL:
+    free(lo_cnt); free(lo_ap); free(lo_ai);
+    free(anc); free(first); free(maxf); free(prevl); free(delta); free(col_cnt);
+    free(sn_par); free(ch_cnt); free(ch_off); free(children); free(flag);
+    sym_free_skel(skel);
+    return 0;
+}
+
+int nics_materialize_sym_flat_pattern(NicsLUContext *ctx)
+{
+    _uint_t n, k, mark = 1U;
+    size_t esz, hi_cnt = 0, sym_mismatch = 0, l_pos = 0, l_cap = 0, u_pos = 0;
+    _uint_t *lo_deg = NULL, *hi_deg = NULL, *up_ap = NULL, *up_ai = NULL;
+    _uint_t *sym_etree_buf = NULL, *sym_anc = NULL;
+    const _uint_t *etree = NULL;
+    _uint_t *flag = NULL, *xi = NULL, *l_ap = NULL, *u_ap = NULL, *l_ai = NULL, *u_ai = NULL;
+    _double_t *l_ax = NULL, *u_ax = NULL;
+
+    if (!ctx || ctx->n == 0 || !ctx->b_ap || !ctx->b_ai || !ctx->col_to_step)
+        return NICS_ERR_ARGUMENT;
+    if (ctx->lu_l_ap && ctx->lu_u_ap && ctx->lu_l_ai && ctx->lu_u_ai && ctx->lu_l_ax && ctx->lu_u_ax)
+        return NICS_OK;
+
+    n = ctx->n;
+    esz = ctx->is_complex ? 2U : 1U;
+    lo_deg = (_uint_t *)calloc((size_t)n, sizeof(_uint_t));
+    hi_deg = (_uint_t *)calloc((size_t)n, sizeof(_uint_t));
+    flag   = (_uint_t *)calloc((size_t)n, sizeof(_uint_t));
+    xi     = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    l_ap   = (_uint_t *)malloc(((size_t)n + 1U) * sizeof(_uint_t));
+    u_ap   = (_uint_t *)malloc(((size_t)n + 1U) * sizeof(_uint_t));
+    if (!lo_deg || !hi_deg || !flag || !xi || !l_ap || !u_ap) goto MAT_OOM;
+
+    for (k = 0; k < n; ++k)
+    {
+        for (_uint_t p = ctx->b_ap[k]; p < ctx->b_ap[k + 1U]; ++p)
+        {
+            _uint_t sc = ctx->col_to_step[ctx->b_ai[p]];
+            if (sc < k) lo_deg[k]++;
+            else if (sc > k) { hi_deg[sc]++; hi_cnt++; }
+        }
+    }
+    up_ap = (_uint_t *)malloc(((size_t)n + 1U) * sizeof(_uint_t));
+    up_ai = (_uint_t *)malloc((hi_cnt ? hi_cnt : 1U) * sizeof(_uint_t));
+    if (!up_ap || !up_ai) goto MAT_OOM;
+    up_ap[0] = 0;
+    for (k = 0; k < n; ++k) { up_ap[k + 1U] = up_ap[k] + hi_deg[k]; hi_deg[k] = up_ap[k]; }
+    for (k = 0; k < n; ++k)
+    {
+        for (_uint_t p = ctx->b_ap[k]; p < ctx->b_ap[k + 1U]; ++p)
+        {
+            _uint_t sc = ctx->col_to_step[ctx->b_ai[p]];
+            if (sc > k) up_ai[hi_deg[sc]++] = k;
+        }
+    }
+    for (k = 0; k < n; ++k)
+    {
+        _uint_t matched = 0;
+        mark++;
+        if (mark >= (_uint_t)0x70000000U) { memset(flag, 0, (size_t)n * sizeof(_uint_t)); mark = 1U; }
+        for (_uint_t p = ctx->b_ap[k]; p < ctx->b_ap[k + 1U]; ++p)
+        {
+            _uint_t sc = ctx->col_to_step[ctx->b_ai[p]];
+            if (sc < k) flag[sc] = mark;
+        }
+        for (_uint_t p = up_ap[k]; p < up_ap[k + 1U]; ++p)
+        {
+            if (flag[up_ai[p]] == mark) matched++;
+            else sym_mismatch++;
+        }
+        sym_mismatch += (size_t)(lo_deg[k] - matched);
+    }
+
+    etree = ctx->etree;
+    if (!etree || sym_mismatch > 0 || ctx->btf_active)
+    {
+        sym_etree_buf = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+        sym_anc       = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+        if (!sym_etree_buf || !sym_anc) goto MAT_OOM;
+        for (k = 0; k < n; ++k) { sym_etree_buf[k] = NICS_EMPTY; sym_anc[k] = k; }
+        for (k = 0; k < n; ++k)
+        {
+            for (_uint_t p = ctx->b_ap[k]; p < ctx->b_ap[k + 1U]; ++p)
+            {
+                _uint_t j = ctx->col_to_step[ctx->b_ai[p]];
+                if (j < k)
+                {
+                    _uint_t r = j;
+                    while (sym_anc[r] != r) { sym_anc[r] = sym_anc[sym_anc[r]]; r = sym_anc[r]; }
+                    if (r != k) { sym_etree_buf[r] = k; sym_anc[r] = k; }
+                }
+            }
+            if (sym_mismatch > 0)
+            {
+                for (_uint_t p = up_ap[k]; p < up_ap[k + 1U]; ++p)
+                {
+                    _uint_t j = up_ai[p];
+                    if (j < k)
+                    {
+                        _uint_t r = j;
+                        while (sym_anc[r] != r) { sym_anc[r] = sym_anc[sym_anc[r]]; r = sym_anc[r]; }
+                        if (r != k) { sym_etree_buf[r] = k; sym_anc[r] = k; }
+                    }
+                }
+            }
+        }
+        free(sym_anc); sym_anc = NULL;
+        etree = sym_etree_buf;
+    }
+
+    l_cap = (ctx->nnz_l > n) ? (ctx->nnz_l - n + 64U) : (ctx->nnz * 4U + 64U);
+    l_ai = (_uint_t *)malloc(l_cap * sizeof(_uint_t));
+    if (!l_ai) goto MAT_OOM;
+
+    memset(flag, 0, (size_t)n * sizeof(_uint_t));
+    mark = 1U;
+    l_ap[0] = 0;
+    for (k = 0; k < n; ++k)
+    {
+        _uint_t l_cnt = 0;
+        mark++;
+        if (mark >= (_uint_t)0x70000000U) { memset(flag, 0, (size_t)n * sizeof(_uint_t)); mark = 1U; }
+        for (_uint_t p = ctx->b_ap[k]; p < ctx->b_ap[k + 1U]; ++p)
+        {
+            _uint_t j = ctx->col_to_step[ctx->b_ai[p]];
+            while (j != NICS_EMPTY && j < k && flag[j] != mark)
+            {
+                flag[j] = mark;
+                xi[l_cnt++] = j;
+                j = etree[j];
+            }
+        }
+        if (sym_mismatch > 0)
+        {
+            for (_uint_t p = up_ap[k]; p < up_ap[k + 1U]; ++p)
+            {
+                _uint_t j = up_ai[p];
+                while (j != NICS_EMPTY && j < k && flag[j] != mark)
+                {
+                    flag[j] = mark;
+                    xi[l_cnt++] = j;
+                    j = etree[j];
+                }
+            }
+        }
+        if (l_pos + l_cnt > l_cap)
+        {
+            size_t ncap = l_cap * 2U + l_cnt + 64U;
+            _uint_t *ni = (_uint_t *)realloc(l_ai, ncap * sizeof(_uint_t));
+            if (!ni) goto MAT_OOM;
+            l_ai = ni; l_cap = ncap;
+        }
+        if (l_cnt > 0)
+        {
+            memcpy(l_ai + l_pos, xi, (size_t)l_cnt * sizeof(_uint_t));
+            l_pos += l_cnt;
+        }
+        l_ap[k + 1U] = (_uint_t)l_pos;
+    }
+    free(sym_etree_buf); sym_etree_buf = NULL;
+    free(up_ap); up_ap = NULL;
+    free(up_ai); up_ai = NULL;
+
+    u_pos = l_pos + n;
+    u_ai = (_uint_t *)malloc((u_pos ? u_pos : 1U) * sizeof(_uint_t));
+    l_ax = (_double_t *)calloc((l_pos ? l_pos : 1U) * esz, sizeof(_double_t));
+    u_ax = (_double_t *)calloc((u_pos ? u_pos : 1U) * esz, sizeof(_double_t));
+    if (!u_ai || !l_ax || !u_ax) goto MAT_OOM;
+
+    for (k = 0; k < n; ++k) lo_deg[k] = 1U;
+    for (size_t pp = 0; pp < l_pos; ++pp) lo_deg[l_ai[pp]]++;
+    u_ap[0] = 0;
+    for (k = 0; k < n; ++k)
+    {
+        u_ap[k + 1U] = u_ap[k] + lo_deg[k];
+        u_ai[u_ap[k]] = k;
+        lo_deg[k] = u_ap[k] + 1U;
+    }
+    for (k = 0; k < n; ++k)
+        for (_uint_t pp = l_ap[k]; pp < l_ap[k + 1U]; ++pp)
+            u_ai[lo_deg[l_ai[pp]]++] = k;
+    for (k = 0; k < n; ++k) hi_deg[k] = l_ap[k];
+    for (k = 0; k < n; ++k)
+        for (_uint_t pp = u_ap[k] + 1U; pp < u_ap[k + 1U]; ++pp)
+            l_ai[hi_deg[u_ai[pp]]++] = k;
+
+    free(lo_deg); free(hi_deg); free(flag); free(xi);
+    free(ctx->lu_l_ap); free(ctx->lu_l_ai); free(ctx->lu_l_ax);
+    free(ctx->lu_u_ap); free(ctx->lu_u_ai); free(ctx->lu_u_ax);
+    ctx->lu_l_ap = l_ap; ctx->lu_l_ai = l_ai; ctx->lu_l_ax = l_ax;
+    ctx->lu_u_ap = u_ap; ctx->lu_u_ai = u_ai; ctx->lu_u_ax = u_ax;
+    ctx->flat_l_cap = l_pos ? l_pos : 1U;
+    ctx->flat_u_cap = u_pos ? u_pos : 1U;
+    ctx->flat_alloc_bytes = l_cap * sizeof(_uint_t) + ctx->flat_l_cap * esz * sizeof(_double_t)
+                          + ctx->flat_u_cap * (sizeof(_uint_t) + esz * sizeof(_double_t));
+    ctx->mf_dirty = 1;
+    return NICS_OK;
+
+MAT_OOM:
+    free(lo_deg); free(hi_deg); free(up_ap); free(up_ai);
+    free(sym_etree_buf); free(sym_anc);
+    free(flag); free(xi); free(l_ap); free(u_ap);
+    free(l_ai); free(u_ai); free(l_ax); free(u_ax);
+    return NICS_ERR_OOM;
+}
+
 int nics_symbolic_lu_static(NicsLUContext *ctx)
 {
     _uint_t n = ctx->n, k;
     _uint_t *flag, *stack, *dfs_pos, *xi, *u_list;
     _uint_t mark = 1;
-    _uint_t *l_ap, *u_ap, *l_ai, *u_ai;
-    size_t l_cap, u_cap, l_pos = 0, u_pos = 0;
+    _uint_t *l_ap, *u_ap, *l_ai = NULL, *u_ai = NULL;
+    size_t l_cap = 0, u_cap = 0, l_pos = 0, u_pos = 0;
     size_t nnz_b = ctx->nnz;
     size_t max_entries = (size_t)n * 2 + nnz_b * 64 + 1024;
     if (max_entries > 40000000ULL) max_entries = 40000000ULL;
@@ -1007,15 +1542,6 @@ int nics_symbolic_lu_static(NicsLUContext *ctx)
     ctx->sym_lu_exact_sym = 0;
     if (n == 0) return NICS_OK;
 
-    /* Initial estimate from predicted NNZ (stat[4]) or 4*nnz */
-    {
-        size_t est = (ctx->stat[4] > 0.0) ? (size_t)(ctx->stat[4] * 0.65) : (nnz_b * 4);
-        if (est < nnz_b + n) est = nnz_b + n;
-        if (est > max_entries) est = max_entries;
-        l_cap = est + n + 64;
-        u_cap = est + n + 64;
-    }
-
     flag    = (_uint_t *)calloc((size_t)n, sizeof(_uint_t));
     stack   = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
     dfs_pos = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
@@ -1023,13 +1549,11 @@ int nics_symbolic_lu_static(NicsLUContext *ctx)
     u_list  = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
     l_ap    = (_uint_t *)malloc(((size_t)n + 1) * sizeof(_uint_t));
     u_ap    = (_uint_t *)malloc(((size_t)n + 1) * sizeof(_uint_t));
-    l_ai    = (_uint_t *)malloc(l_cap * sizeof(_uint_t));
-    u_ai    = (_uint_t *)malloc(u_cap * sizeof(_uint_t));
 
-    if (!flag || !stack || !dfs_pos || !xi || !u_list || !l_ap || !u_ap || !l_ai || !u_ai)
+    if (!flag || !stack || !dfs_pos || !xi || !u_list || !l_ap || !u_ap)
     {
         free(flag); free(stack); free(dfs_pos); free(xi); free(u_list);
-        free(l_ap); free(u_ap); free(l_ai); free(u_ai);
+        free(l_ap); free(u_ap);
         return NICS_ERR_OOM;
     }
 
@@ -1164,6 +1688,99 @@ int nics_symbolic_lu_static(NicsLUContext *ctx)
                         etree = sym_etree_buf;
                     }
 
+                    /* Fast path: compressed supernodal symbolic skeleton -> direct MF/RMFE/CMF plan
+                     * without materializing row-by-row lu_l_ai/lu_u_ai or unused lu_l_ax/lu_u_ax! */
+                    if (ctx->cfg[12] == 0.0 && ctx->cfg[18] <= 0.0)
+                    {
+                        NicsSymSkel skel;
+                        if (sym_build_skel(ctx, etree, (sym_mismatch > 0), &skel))
+                        {
+                            if (ctx->mf_is_complex) nics_mf_free_complex(ctx);
+                            else if (ctx->mf_is_ext) nics_mf_free_real_ext(ctx);
+                            else nics_mf_free(ctx);
+                            ctx->mf_is_complex = 0;
+                            ctx->mf_is_ext = 0;
+                            nics_td_free(ctx);
+                            nics_et_free(ctx);
+                            nics_cdt_free(ctx);
+
+                            if (ctx->b_ap && ctx->b_ai && ctx->col_to_step)
+                            {
+                                size_t bnz = (size_t)ctx->b_ap[n];
+                                free(ctx->b_step);
+                                ctx->b_step = (_uint_t *)malloc((bnz ? bnz : 1) * sizeof(_uint_t));
+                                if (ctx->b_step)
+                                {
+                                    for (size_t bp = 0; bp < bnz; ++bp)
+                                        ctx->b_step[bp] = ctx->col_to_step[ctx->b_ai[bp]];
+                                }
+                            }
+                            if (ctx->is_complex)
+                            {
+                                nics_mf_build_complex_from_skel(ctx, &skel);
+                                ctx->mf_is_complex = ctx->mf_valid ? 1 : 0;
+                            }
+                            else
+                            {
+                                ctx->mf_is_ext = 0;
+                                nics_mf_build_from_skel(ctx, &skel);
+                                if (!ctx->mf_valid)
+                                    nics_mf_build_real_ext_from_skel(ctx, &skel);
+                                ctx->mf_is_complex = 0;
+                            }
+                            if (ctx->mf_valid)
+                            {
+                                size_t sk_nnz_l = skel.nnz_l;
+                                sym_free_skel(&skel);
+                                free(sym_etree_buf); free(up_ap); free(up_ai);
+                                free(lo_deg); free(hi_deg);
+                                free(flag); free(stack); free(dfs_pos); free(xi); free(u_list);
+                                free(l_ap); free(u_ap);
+
+                                free(ctx->lu_l_ap); free(ctx->lu_l_ai); free(ctx->lu_l_ax);
+                                free(ctx->lu_u_ap); free(ctx->lu_u_ai); free(ctx->lu_u_ax);
+                                ctx->lu_l_ap = NULL; ctx->lu_l_ai = NULL; ctx->lu_l_ax = NULL;
+                                ctx->lu_u_ap = NULL; ctx->lu_u_ai = NULL; ctx->lu_u_ax = NULL;
+                                ctx->flat_l_cap = 0;
+                                ctx->flat_u_cap = 0;
+                                ctx->flat_alloc_bytes = 0;
+                                ctx->nnz_l = sk_nnz_l;
+                                ctx->nnz_u = sk_nnz_l;
+                                ctx->use_flat_lu = 1;
+                                ctx->has_sym_lu = 1;
+                                ctx->sym_lu_exact_sym = 1;
+                                nics_btf_update_f_steps(ctx);
+                                ctx->solve_flops = (ctx->is_complex ? 8.0 : 2.0) * (double)(ctx->nnz_l + ctx->nnz_u - n + ctx->btf_f_nnz) +
+                                                   (ctx->is_complex ? 6.0 : 1.0) * (double)n;
+                                ctx->stat[8]  = (double)(ctx->nnz_l + ctx->nnz_u - n + ctx->btf_f_nnz);
+                                ctx->stat[9]  = (double)ctx->nnz_l;
+                                ctx->stat[10] = (double)ctx->nnz_u;
+                                return NICS_OK;
+                            }
+                            sym_free_skel(&skel);
+                        }
+                    }
+
+                    /* Allocate row-by-row CSR arrays lazily for full symbolic fallback */
+                    if (!l_ai || !u_ai)
+                    {
+                        size_t est = (ctx->stat[4] > 0.0) ? (size_t)(ctx->stat[4] * 0.65) : (nnz_b * 4);
+                        if (est < nnz_b + n) est = nnz_b + n;
+                        if (est > max_entries) est = max_entries;
+                        l_cap = est + n + 64;
+                        u_cap = est + n + 64;
+                        if (!l_ai) l_ai = (_uint_t *)malloc(l_cap * sizeof(_uint_t));
+                        if (!u_ai) u_ai = (_uint_t *)malloc(u_cap * sizeof(_uint_t));
+                        if (!l_ai || !u_ai)
+                        {
+                            free(sym_etree_buf); free(up_ap); free(up_ai);
+                            free(lo_deg); free(hi_deg);
+                            free(flag); free(stack); free(dfs_pos); free(xi); free(u_list);
+                            free(l_ap); free(u_ap); free(l_ai); free(u_ai);
+                            return NICS_ERR_OOM;
+                        }
+                    }
+
                     memset(flag, 0, (size_t)n * sizeof(_uint_t));
                     mark = 1;
                     l_ap[0] = 0;
@@ -1282,6 +1899,24 @@ int nics_symbolic_lu_static(NicsLUContext *ctx)
         u_pos = 0;
         memset(flag, 0, (size_t)n * sizeof(_uint_t));
         mark = 1;
+    }
+
+    /* Allocate row-by-row CSR arrays lazily if general Gilbert-Peierls path is reached */
+    if (!l_ai || !u_ai)
+    {
+        size_t est = (ctx->stat[4] > 0.0) ? (size_t)(ctx->stat[4] * 0.65) : (nnz_b * 4);
+        if (est < nnz_b + n) est = nnz_b + n;
+        if (est > max_entries) est = max_entries;
+        l_cap = est + n + 64;
+        u_cap = est + n + 64;
+        if (!l_ai) l_ai = (_uint_t *)malloc(l_cap * sizeof(_uint_t));
+        if (!u_ai) u_ai = (_uint_t *)malloc(u_cap * sizeof(_uint_t));
+        if (!l_ai || !u_ai)
+        {
+            free(flag); free(stack); free(dfs_pos); free(xi); free(u_list);
+            free(l_ap); free(u_ap); free(l_ai); free(u_ai);
+            return NICS_ERR_OOM;
+        }
     }
 
     /* General asymmetric exact static-pivot symbolic LU via Gilbert-Peierls DFS + Eisenstat-Liu pruning */

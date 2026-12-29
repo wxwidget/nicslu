@@ -16,27 +16,32 @@
 
 
 
-int nics_camd_order(
+int nics_camd_order_w(
     _uint_t n,
     const _uint_t *sym_ap,
     const _uint_t *sym_ai,
     const _uint_t *cset,
     _uint_t num_csets,
+    const _uint_t *init_vwgt,
+    _uint_t orig_n,
     double dense_thresh,
-    _uint_t *perm_out)
+    _uint_t *perm_out,
+    const volatile int *abort_flag)
 {
-    _uint_t i, cur_c, k = 0, ncmpa = 0;
+    _uint_t i, cur_c, k = 0, ncmpa = 0, step_iter = 0;
     size_t nnz, iw_cap, pfree;
     _uint_t dense_th;
     _int_t *pe = NULL, *nv = NULL, *elen = NULL, *head = NULL, *next = NULL, *last = NULL;
     _int_t *len = NULL, *degree = NULL, *w = NULL, *iw = NULL;
     _uint_t *hash_head = NULL, *hash_next = NULL, *hval = NULL;
-    _uint_t *c_head = NULL, *c_next = NULL, *dense_list = NULL, n_dense = 0;
+    _uint_t *c_head = NULL, *c_next = NULL, *dense_list = NULL, n_dense = 0, n_dense_orig = 0;
     _uint_t *child_head = NULL, *child_tail = NULL, *child_next = NULL, *roots = NULL, n_roots = 0;
     unsigned char *in_bucket = NULL;
     _int_t wflg = 2, max_wflg = 0x70000000;
+    int rc_ret = NICS_OK;
 
     if (n == 0) return NICS_OK;
+    if (orig_n == 0) orig_n = n;
     for (i = 0; i < n; ++i) perm_out[i] = i;
     if (n <= 2) return NICS_OK;
     if (!cset || num_csets == 0) num_csets = 1;
@@ -44,9 +49,9 @@ int nics_camd_order(
     nnz = (size_t)sym_ap[n];
     if (dense_thresh <= 0.0) dense_thresh = 10.0;
     {
-        _uint_t dt = (_uint_t)(dense_thresh * sqrt((double)n));
+        _uint_t dt = (_uint_t)(dense_thresh * sqrt((double)orig_n));
         dense_th = (dt < 32U) ? 32U : dt;
-        if (dense_th > n) dense_th = n;
+        if (dense_th > orig_n) dense_th = orig_n;
     }
 
     iw_cap = nnz + (size_t)n * 4 + 128;
@@ -56,7 +61,7 @@ int nics_camd_order(
     len        = (_int_t *)malloc((size_t)n * sizeof(_int_t));
     degree     = (_int_t *)malloc((size_t)n * sizeof(_int_t));
     w          = (_int_t *)calloc((size_t)n, sizeof(_int_t));
-    head       = (_int_t *)malloc(((size_t)n + 1) * sizeof(_int_t));
+    head       = (_int_t *)malloc(((size_t)orig_n + 1) * sizeof(_int_t));
     next       = (_int_t *)malloc((size_t)n * sizeof(_int_t));
     last       = (_int_t *)malloc((size_t)n * sizeof(_int_t));
     iw         = (_int_t *)malloc(iw_cap * sizeof(_int_t));
@@ -76,10 +81,11 @@ int nics_camd_order(
         !hash_head || !hash_next || !hval || !c_head || !c_next || !dense_list ||
         !child_head || !child_tail || !child_next || !roots || !in_bucket)
     {
-        goto oom_camd;
+        rc_ret = NICS_ERR_OOM;
+        goto done_camd;
     }
 
-    for (i = 0; i <= n; ++i) head[i] = -1;
+    for (i = 0; i <= orig_n; ++i) head[i] = -1;
     for (i = 0; i < num_csets; ++i) c_head[i] = NICS_EMPTY;
     for (i = 0; i < n; ++i)
     {
@@ -94,23 +100,35 @@ int nics_camd_order(
     for (i = 0; i < n; ++i)
     {
         _uint_t d = sym_ap[i + 1] - sym_ap[i];
+        _uint_t vw_i = init_vwgt ? init_vwgt[i] : 1U;
+        _uint_t d_w = 0;
         _uint_t cs = cset ? cset[i] : 0;
-        nv[i] = 1;
+        if (init_vwgt)
+        {
+            for (_uint_t p = sym_ap[i]; p < sym_ap[i + 1]; ++p)
+                d_w += init_vwgt[sym_ai[p]];
+        }
+        else
+        {
+            d_w = d;
+        }
+        nv[i] = (_int_t)vw_i;
         elen[i] = 0;
         w[i] = 1;
-        if (d > dense_th && d > (n / 8U))
+        if (d_w > dense_th && d_w > (orig_n / 8U))
         {
             pe[i] = -1;
             len[i] = 0;
-            degree[i] = (_int_t)n;
+            degree[i] = (_int_t)orig_n;
             nv[i] = 0; /* eliminated last */
             dense_list[n_dense++] = i;
+            n_dense_orig += vw_i;
         }
         else
         {
             pe[i] = (_int_t)pfree;
             len[i] = (_int_t)d;
-            degree[i] = (_int_t)d;
+            degree[i] = (_int_t)d_w;
             if (d > 0)
             {
                 for (_uint_t p = sym_ap[i]; p < sym_ap[i + 1]; ++p)
@@ -121,10 +139,16 @@ int nics_camd_order(
         }
     }
 
-    for (cur_c = 0; cur_c < num_csets && k + n_dense < n; ++cur_c)
+    for (cur_c = 0; cur_c < num_csets && k + n_dense_orig < orig_n; ++cur_c)
     {
-        _uint_t mindeg = n;
+        _uint_t mindeg = orig_n;
         _uint_t u = c_head[cur_c];
+
+        if (abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))
+        {
+            rc_ret = NICS_ERR_CANCELLED;
+            goto done_camd;
+        }
 
         /* Insert all alive root supervariables of constraint set cur_c into degree buckets */
         while (u != NICS_EMPTY)
@@ -132,7 +156,8 @@ int nics_camd_order(
             if (nv[u] > 0 && elen[u] >= 0)
             {
                 _uint_t d = (_uint_t)degree[u];
-                if (d > n - k - 1) d = n - k - 1;
+                _uint_t max_d = (orig_n > k + 1U) ? (orig_n - k - 1U) : 0U;
+                if (d > max_d) d = max_d;
                 degree[u] = (_int_t)d;
                 {
                     _int_t h = head[d];
@@ -147,13 +172,20 @@ int nics_camd_order(
             u = c_next[u];
         }
 
-        while (k + n_dense < n)
+        while (k + n_dense_orig < orig_n)
         {
             _int_t me, ln, eln, p, p1, p2, p3, pn, nvi, le_pos;
             _uint_t pme_deg;
 
-            while (mindeg <= n && head[mindeg] < 0) mindeg++;
-            if (mindeg > n) break; /* current constraint set cur_c exhausted! */
+            if (abort_flag && ((++step_iter & 255U) == 0U) &&
+                __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))
+            {
+                rc_ret = NICS_ERR_CANCELLED;
+                goto done_camd;
+            }
+
+            while (mindeg <= orig_n && head[mindeg] < 0) mindeg++;
+            if (mindeg > orig_n) break; /* current constraint set cur_c exhausted! */
 
             me = head[mindeg];
             {
@@ -168,7 +200,7 @@ int nics_camd_order(
 
             roots[n_roots++] = (_uint_t)me;
             k += (_uint_t)nvi;
-            if (k + n_dense >= n) break;
+            if (k + n_dense_orig >= orig_n) break;
 
             ln  = len[me];
             eln = elen[me];
@@ -196,7 +228,7 @@ int nics_camd_order(
                 {
                     size_t ncap = iw_cap * 2 + (size_t)n + 64;
                     _int_t *niw = (_int_t *)realloc(iw, ncap * sizeof(_int_t));
-                    if (!niw) goto oom_camd;
+                    if (!niw) { rc_ret = NICS_ERR_OOM; goto done_camd; }
                     iw = niw; iw_cap = ncap;
                 }
             }
@@ -251,12 +283,12 @@ int nics_camd_order(
 
             /* Step B: compute w[e] for external degree bound & aggressive absorption */
             _int_t w_in_me = wflg;
-            wflg += (_int_t)n + 2;
+            wflg += (_int_t)orig_n + 2;
             if (wflg >= max_wflg)
             {
                 for (_uint_t v = 0; v < n; ++v) if (w[v] != 0) w[v] = 1;
                 w_in_me = 1;
-                wflg = (_int_t)n + 4;
+                wflg = (_int_t)orig_n + 4;
                 for (p = pe[me]; p < pe[me] + len[me]; ++p) w[iw[p]] = w_in_me;
             }
 
@@ -269,8 +301,8 @@ int nics_camd_order(
                 {
                     _int_t e = iw[q];
                     if (pe[e] < 0) continue;
-                    if (w[e] < wflg - (_int_t)n)
-                        w[e] = wflg - (_int_t)n + degree[e]; /* degree[e] holds element weight */
+                    if (w[e] < wflg - (_int_t)orig_n)
+                        w[e] = wflg - (_int_t)orig_n + degree[e]; /* degree[e] holds element weight */
                     w[e] -= nv[i_v];
                 }
             }
@@ -302,7 +334,7 @@ int nics_camd_order(
                 {
                     _int_t e = iw[q];
                     if (pe[e] < 0) continue;
-                    _int_t ext_e = w[e] - (wflg - (_int_t)n);
+                    _int_t ext_e = w[e] - (wflg - (_int_t)orig_n);
                     if (ext_e <= 0)
                     {
                         /* Absorbed element */
@@ -327,8 +359,6 @@ int nics_camd_order(
                     n_deg += nv[j];
                     h_acc = (h_acc * 131U) + j + 1;
                 }
-                /* Actually re-mark me members so direct vars in me aren't double-counted!
-                 * Wait: we can skip direct-var overlap safely: clamp n_deg <= n - k - nv[i_v]. */
                 /* Append me as element of i_v: shift direct vars right by 1 or relocate */
                 if (pn + 1 > p3)
                 {
@@ -338,7 +368,7 @@ int nics_camd_order(
                     {
                         size_t ncap = iw_cap * 2 + (size_t)tot + 64;
                         _int_t *niw = (_int_t *)realloc(iw, ncap * sizeof(_int_t));
-                        if (!niw) goto oom_camd;
+                        if (!niw) { rc_ret = NICS_ERR_OOM; goto done_camd; }
                         iw = niw; iw_cap = ncap;
                     }
                     if (d_cnt > 0) memmove(iw + pfree + new_eln + 1, iw + p1 + new_eln, (size_t)d_cnt * sizeof(_int_t));
@@ -359,7 +389,8 @@ int nics_camd_order(
                 h_acc = (h_acc * 131U) + me + 1;
                 if (n_deg < 0) n_deg = 0;
                 {
-                    _int_t rem = (_int_t)n - (_int_t)k - nv[i_v];
+                    _int_t rem = (_int_t)orig_n - (_int_t)k - nv[i_v];
+                    if (rem < 0) rem = 0;
                     if (n_deg > rem) n_deg = rem;
                 }
                 degree[i_v] = n_deg;
@@ -424,6 +455,7 @@ int nics_camd_order(
                 if (nv[i_v] > 0 && (!cset || cset[i_v] == cur_c))
                 {
                     _uint_t d = (_uint_t)degree[i_v];
+                    if (d > orig_n) d = orig_n;
                     _int_t h = head[d];
                     next[i_v] = h;
                     last[i_v] = -1;
@@ -436,7 +468,7 @@ int nics_camd_order(
         }
     }
 
-    /* Emit expanded permutation */
+    /* Emit expanded permutation (over compressed vertex IDs 0..n-1) */
     {
         _uint_t pos = 0;
         for (i = 0; i < n_roots; ++i)
@@ -458,21 +490,26 @@ int nics_camd_order(
         }
     }
 
+done_camd:
     free(pe); free(nv); free(elen); free(len); free(degree); free(w);
     free(head); free(next); free(last); free(iw);
     free(hash_head); free(hash_next); free(hval);
     free(c_head); free(c_next); free(dense_list);
     free(child_head); free(child_tail); free(child_next); free(roots); free(in_bucket);
     (void)ncmpa;
-    return NICS_OK;
+    return rc_ret;
+}
 
-oom_camd:
-    free(pe); free(nv); free(elen); free(len); free(degree); free(w);
-    free(head); free(next); free(last); free(iw);
-    free(hash_head); free(hash_next); free(hval);
-    free(c_head); free(c_next); free(dense_list);
-    free(child_head); free(child_tail); free(child_next); free(roots); free(in_bucket);
-    return NICS_ERR_OOM;
+int nics_camd_order(
+    _uint_t n,
+    const _uint_t *sym_ap,
+    const _uint_t *sym_ai,
+    const _uint_t *cset,
+    _uint_t num_csets,
+    double dense_thresh,
+    _uint_t *perm_out)
+{
+    return nics_camd_order_w(n, sym_ap, sym_ai, cset, num_csets, NULL, n, dense_thresh, perm_out, NULL);
 }
 
 /* ============================================================================
@@ -733,7 +770,7 @@ static int nd_coarsen(const NDGraph *fg, NDGraph *cg, _uint_t *order_buf, _uint_
 }
 
 /* Two-Heap FM Vertex Separator Refinement on NDGraph with initial part[0..n-1] in {0=A, 1=B, 2=S} */
-static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part)
+static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part, const volatile int *abort_flag)
 {
     _uint_t n = g->n, i;
     _uint_t vw_part[3] = {0, 0, 0};
@@ -780,6 +817,7 @@ static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part)
     int max_pass = (n > 16384U) ? 3 : 4;
     for (int pass = 0; pass < max_pass; ++pass)
     {
+        if (abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE)) break;
         _uint_t n_hist = 0, best_hist = 0, bad_moves = 0;
         _uint_t best_s = vw_part[2];
         _uint_t max_side = (_uint_t)(0.60 * (double)g->total_vw) + 4U;
@@ -814,8 +852,10 @@ static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part)
         }
 
         long best_bal = labs((long)vw_part[0] - (long)vw_part[1]);
+        _uint_t fm_iter = 0;
         while ((hA.sz > 0 || hB.sz > 0) && bad_moves < bad_limit && n_hist < 2 * n)
         {
+            if (abort_flag && ((++fm_iter & 255U) == 0U) && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE)) break;
             int choose = -1; /* 0 = move S->A, 1 = move S->B */
             int canA = (hA.sz > 0 && vw_part[0] + g->vwgt[hA.nodes[0]] <= max_side);
             int canB = (hB.sz > 0 && vw_part[1] + g->vwgt[hB.nodes[0]] <= max_side);
@@ -943,7 +983,7 @@ static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part)
             part[v] = oldp;
             vw_part[oldp] += g->vwgt[v];
         }
-        if (!improved) break;
+        if (!improved || (abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))) break;
     }
 
     /* 1-sided zero-cost separator squeeze: absorb redundant S vertices that touch only A or only B */
@@ -989,7 +1029,7 @@ static void nd_fm_refine_separator(const NDGraph *g, unsigned char *part)
 }
 
 /* Greedy Graph Growing Partitioning (GGGP) + Edge-FM + Vertex Cover on coarsest graph */
-static void nd_init_bisect(const NDGraph *g, unsigned char *best_part, int n_seeds)
+static void nd_init_bisect(const NDGraph *g, unsigned char *best_part, int n_seeds, const volatile int *abort_flag)
 {
     _uint_t n = g->n, i, seed;
     _uint_t *q = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
@@ -1015,6 +1055,7 @@ static void nd_init_bisect(const NDGraph *g, unsigned char *best_part, int n_see
     if (n_seeds > 6) n_seeds = 6;
     for (int r = 0; r < n_seeds; ++r)
     {
+        if (abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE)) break;
         _uint_t s0 = seeds[r] % n, last_v = s0;
         for (int bfs = 0; bfs < 2; ++bfs)
         {
@@ -1127,7 +1168,7 @@ static void nd_init_bisect(const NDGraph *g, unsigned char *best_part, int n_see
                         }
                     }
                 }
-                nd_fm_refine_separator(g, tmp);
+                nd_fm_refine_separator(g, tmp, abort_flag);
                 _uint_t sep_w = 0, a_w = 0, b_w = 0;
                 for (i = 0; i < n; ++i)
                 {
@@ -1148,7 +1189,7 @@ static void nd_init_bisect(const NDGraph *g, unsigned char *best_part, int n_see
     free(q); free(vis); free(cur); free(keys); free(nod); free(pos); free(ed_g);
 }
 
-static int nd_multilevel_bisect(const NDGraph *g, unsigned char *part_out)
+static int nd_multilevel_bisect(const NDGraph *g, unsigned char *part_out, const volatile int *abort_flag)
 {
     NDGraph levels[16];
     int nlev = 1, l;
@@ -1162,6 +1203,12 @@ static int nd_multilevel_bisect(const NDGraph *g, unsigned char *part_out)
 
     while (nlev < 16 && levels[nlev - 1].n > 140)
     {
+        if (abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))
+        {
+            free(order_buf); free(mark_buf);
+            for (l = 1; l < nlev; ++l) nd_free_graph(&levels[l]);
+            return NICS_ERR_CANCELLED;
+        }
         if (nd_coarsen(&levels[nlev - 1], &levels[nlev], order_buf, mark_buf) != NICS_OK)
             break;
         if (levels[nlev].n >= (_uint_t)(0.88 * (double)levels[nlev - 1].n))
@@ -1180,17 +1227,29 @@ static int nd_multilevel_bisect(const NDGraph *g, unsigned char *part_out)
         return NICS_ERR_OOM;
     }
 
-    nd_init_bisect(&levels[nlev - 1], cpart, (g->n >= 4000U) ? 6 : 2);
+    if (abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))
+    {
+        free(cpart);
+        for (l = 1; l < nlev; ++l) nd_free_graph(&levels[l]);
+        return NICS_ERR_CANCELLED;
+    }
+    nd_init_bisect(&levels[nlev - 1], cpart, (g->total_vw >= 4000U) ? 6 : 2, abort_flag);
 
     for (l = nlev - 1; l >= 1; --l)
     {
+        if (abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))
+        {
+            free(cpart);
+            for (int k = 1; k <= l; ++k) nd_free_graph(&levels[k]);
+            return NICS_ERR_CANCELLED;
+        }
         _uint_t fn = levels[l - 1].n;
         unsigned char *fpart = (unsigned char *)malloc((size_t)fn);
         const _uint_t *cmap = levels[l].cmap;
         if (!fpart) { free(cpart); for (int k = 1; k < nlev; ++k) nd_free_graph(&levels[k]); return NICS_ERR_OOM; }
         for (_uint_t i = 0; i < fn; ++i) fpart[i] = cpart[cmap[i]];
         free(cpart);
-        nd_fm_refine_separator(&levels[l - 1], fpart);
+        nd_fm_refine_separator(&levels[l - 1], fpart, abort_flag);
         nd_free_graph(&levels[l]);
         cpart = fpart;
     }
@@ -1202,10 +1261,13 @@ static int nd_multilevel_bisect(const NDGraph *g, unsigned char *part_out)
 
 static void nd_build_csets_rec(
     const NDGraph *g, const _uint_t *orig_ids,
-    _uint_t *cset, _uint_t *cset_counter, int depth)
+    _uint_t *cset, _uint_t *cset_counter, int depth,
+    const volatile int *abort_flag)
 {
     _uint_t n = g->n, i;
-    if (n <= 192 || depth >= 16)
+    if (abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))
+        return;
+    if (n <= 64U || g->total_vw <= 192U || depth >= 16)
     {
         _uint_t cid = (*cset_counter)++;
         for (i = 0; i < n; ++i) cset[orig_ids[i]] = cid;
@@ -1213,17 +1275,20 @@ static void nd_build_csets_rec(
     }
 
     unsigned char *part = (unsigned char *)malloc((size_t)n);
-    if (!part || nd_multilevel_bisect(g, part) != NICS_OK)
+    int brc = part ? nd_multilevel_bisect(g, part, abort_flag) : NICS_ERR_OOM;
+    if (brc != NICS_OK)
     {
         free(part);
+        if (brc == NICS_ERR_CANCELLED) return;
         _uint_t cid = (*cset_counter)++;
         for (i = 0; i < n; ++i) cset[orig_ids[i]] = cid;
         return;
     }
 
     _uint_t cnt[3] = {0, 0, 0};
-    for (i = 0; i < n; ++i) cnt[part[i]]++;
-    if (cnt[0] < 48 || cnt[1] < 48)
+    _uint_t vw[3] = {0, 0, 0};
+    for (i = 0; i < n; ++i) { cnt[part[i]]++; vw[part[i]] += g->vwgt[i]; }
+    if (vw[0] < 48U || vw[1] < 48U || cnt[0] < 16U || cnt[1] < 16U)
     {
         free(part);
         _uint_t cid = (*cset_counter)++;
@@ -1252,7 +1317,7 @@ static void nd_build_csets_rec(
         }
         memset(&sg, 0, sizeof(sg));
         sg.n = sn;
-        sg.total_vw = sn;
+        sg.total_vw = vw[side];
         sg.xadj = (_uint_t *)malloc(((size_t)sn + 1) * sizeof(_uint_t));
         sg.vwgt = (_uint_t *)malloc((size_t)sn * sizeof(_uint_t));
         sg.adjncy = (_uint_t *)malloc((e_cnt ? e_cnt : 1) * sizeof(_uint_t));
@@ -1266,7 +1331,7 @@ static void nd_build_csets_rec(
             {
                 if (part[i] == (unsigned char)side)
                 {
-                    sg.vwgt[k_idx++] = 1;
+                    sg.vwgt[k_idx++] = g->vwgt[i];
                     for (_uint_t p = g->xadj[i]; p < g->xadj[i + 1]; ++p)
                     {
                         _uint_t v = g->adjncy[p];
@@ -1280,7 +1345,7 @@ static void nd_build_csets_rec(
                     sg.xadj[k_idx] = (_uint_t)epos;
                 }
             }
-            nd_build_csets_rec(&sg, sub_orig, cset, cset_counter, depth + 1);
+            nd_build_csets_rec(&sg, sub_orig, cset, cset_counter, depth + 1, abort_flag);
         }
         else
         {
@@ -1301,29 +1366,32 @@ static void nd_build_csets_rec(
     free(part);
 }
 
-int nics_nd_camd_order(
+int nics_nd_camd_order_w(
     _uint_t n,
     const _uint_t *sym_ap,
     const _uint_t *sym_ai,
+    const _uint_t *init_vwgt,
+    _uint_t orig_n,
     double dense_thresh,
-    _uint_t *perm_out)
+    _uint_t *perm_out,
+    const volatile int *abort_flag)
 {
-    _uint_t i, cset_counter = 0;
+    _uint_t i, cset_counter = 0, total_vw = 0;
     size_t nnz;
     NDGraph root;
     _uint_t *orig_ids, *cset;
     int ret;
 
     if (n == 0) return NICS_OK;
+    if (orig_n == 0) orig_n = n;
     for (i = 0; i < n; ++i) perm_out[i] = i;
     if (n <= 256)
-        return nics_camd_order(n, sym_ap, sym_ai, NULL, 1, dense_thresh, perm_out);
+        return nics_camd_order_w(n, sym_ap, sym_ai, NULL, 1, init_vwgt, orig_n, dense_thresh, perm_out, abort_flag);
 
     nnz = (size_t)sym_ap[n];
     orig_ids = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
     cset     = (_uint_t *)calloc((size_t)n, sizeof(_uint_t));
     root.n = n;
-    root.total_vw = n;
     root.xadj   = (_uint_t *)sym_ap;
     root.adjncy = (_uint_t *)sym_ai;
     root.vwgt   = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
@@ -1336,15 +1404,27 @@ int nics_nd_camd_order(
         return NICS_ERR_OOM;
     }
 
-    for (i = 0; i < n; ++i) { orig_ids[i] = i; root.vwgt[i] = 1; }
+    for (i = 0; i < n; ++i)
+    {
+        _uint_t vw_i = init_vwgt ? init_vwgt[i] : 1U;
+        orig_ids[i] = i;
+        root.vwgt[i] = vw_i;
+        total_vw += vw_i;
+    }
+    root.total_vw = total_vw;
     for (size_t p = 0; p < nnz; ++p) root.ewgt[p] = 1;
 
-    nd_build_csets_rec(&root, orig_ids, cset, &cset_counter, 0);
+    nd_build_csets_rec(&root, orig_ids, cset, &cset_counter, 0, abort_flag);
 
     free(orig_ids); free(root.vwgt); free(root.ewgt);
+    if (abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))
+    {
+        free(cset);
+        return NICS_ERR_CANCELLED;
+    }
     if (cset_counter == 0) cset_counter = 1;
 
-    ret = nics_camd_order(n, sym_ap, sym_ai, cset, cset_counter, dense_thresh, perm_out);
+    ret = nics_camd_order_w(n, sym_ap, sym_ai, cset, cset_counter, init_vwgt, orig_n, dense_thresh, perm_out, abort_flag);
     free(cset);
     if (ret != NICS_OK || n <= 4) return ret;
 
@@ -1422,4 +1502,14 @@ int nics_nd_camd_order(
         free(invp); free(anc); free(par); free(fch); free(nsib); free(stk); free(nperm);
     }
     return ret;
+}
+
+int nics_nd_camd_order(
+    _uint_t n,
+    const _uint_t *sym_ap,
+    const _uint_t *sym_ai,
+    double dense_thresh,
+    _uint_t *perm_out)
+{
+    return nics_nd_camd_order_w(n, sym_ap, sym_ai, NULL, n, dense_thresh, perm_out, NULL);
 }

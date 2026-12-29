@@ -393,9 +393,17 @@ typedef struct NicsLUContext
     _uint_t          par_dense_thresh;
     _uint_t         *par_sym_ap;
     _uint_t         *par_sym_ai;
+    const _uint_t   *par_sym_vwgt;
+    _uint_t          par_sym_n;
+    _uint_t          par_orig_n;
     const _uint_t   *par_mat_ap;
     const _uint_t   *par_mat_ai;
     int              par_is_complex;
+    _Alignas(64) volatile int      par_order_abort_nd;
+    _Alignas(64) volatile int      par_order_amd_done;
+    _Alignas(64) volatile uint64_t par_order_best_fl_bits;
+    int                            par_order_amd_total;
+    int                            par_order_allow_lb_prune;
 
     /* Multifrontal supernodal real LU plan (optional fast path) */
     void            *mf_plan;
@@ -573,11 +581,34 @@ int  nics_static_scaling(_uint_t n, const _uint_t *ap, const _uint_t *ai, const 
 int  nics_build_sym_pattern(_uint_t n, const _uint_t *ap, const _uint_t *ai,
                             const _uint_t *row_perm, const _uint_t *col_perm,
                             _uint_t **out_ap, _uint_t **out_ai);
+#define NICS_ERR_CANCELLED (-99)
+
+typedef struct NicsCompGraph
+{
+    int      active;
+    _uint_t  orig_n;
+    _uint_t  n_comp;
+    _uint_t *ap;
+    _uint_t *ai;
+    _uint_t *vwgt;
+    _uint_t *g_head;
+    _uint_t *g_next;
+} NicsCompGraph;
+
+int  nics_compress_sym_graph(_uint_t n, const _uint_t *sym_ap, const _uint_t *sym_ai,
+                             NicsCompGraph *cg);
+void nics_expand_comp_perm(const NicsCompGraph *cg, const _uint_t *c_perm, _uint_t *perm_out);
+void nics_free_comp_graph(NicsCompGraph *cg);
+
 int  nics_compute_ordering(int method, _uint_t n, const _uint_t *sym_ap, const _uint_t *sym_ai,
                            _uint_t dense_thresh, _uint_t *perm);
 int  nics_compute_ordering_and_cost(int method, _uint_t n, const _uint_t *sym_ap, const _uint_t *sym_ai,
                                     _uint_t dense_thresh, _uint_t *perm,
                                     _uint_t *out_etree_h, double *out_flops, double *out_nnz);
+int  nics_compute_ordering_and_cost_w(int method, _uint_t n, const _uint_t *sym_ap, const _uint_t *sym_ai,
+                                      const _uint_t *init_nv, _uint_t orig_n, _uint_t dense_thresh,
+                                      _uint_t *perm, _uint_t *out_etree_h, double *out_flops, double *out_nnz,
+                                      const volatile uint64_t *best_fl_bits, const volatile int *abort_nd);
 int  nics_estimate_ordering_cost(_uint_t n, const _uint_t *sym_ap, const _uint_t *sym_ai,
                                  const _uint_t *perm,
                                  _uint_t *out_etree_h, double *out_flops, double *out_nnz);
@@ -617,8 +648,27 @@ int  nics_factorize_complex_row(NicsLUContext *ctx, NicsThreadWork *ws,
 int  nics_refactorize_complex_row(NicsLUContext *ctx, NicsThreadWork *ws,
                                   const _double_t *ax, _uint_t k);
 
+/* Compressed symmetric supernodal symbolic skeleton (built in O(nnz(A) + sum m_s)) */
+typedef struct NicsSymSkel
+{
+    _uint_t  n;
+    _uint_t  nsn;
+    _uint_t *s0;        /* nsn */
+    _uint_t *bs;        /* nsn */
+    _uint_t *m;         /* nsn */
+    _uint_t *r2s;       /* n */
+    _uint_t *cols_off;  /* nsn + 1 */
+    _uint_t *cols_pool; /* cols_off[nsn], sorted ascending per supernode */
+    size_t   nnz_l;     /* exact nnz(L) incl. diag == nnz(U) */
+    double   tot_flops; /* exact structural flops */
+} NicsSymSkel;
+
+/* On-demand exact symmetric-envelope CSR pattern materializer for cold APIs */
+int  nics_materialize_sym_flat_pattern(NicsLUContext *ctx);
+
 /* Multifrontal supernodal real LU engine (nicslu_mf_real.c) */
 int  nics_mf_build(NicsLUContext *ctx);
+int  nics_mf_build_from_skel(NicsLUContext *ctx, const NicsSymSkel *skel);
 void nics_mf_free(NicsLUContext *ctx);
 int  nics_mf_factor_serial(NicsLUContext *ctx, const _double_t *ax);
 int  nics_mf_factor_parallel(NicsLUContext *ctx, const _double_t *ax, int threads);
@@ -629,6 +679,7 @@ void nics_mf_sync_to_flat_lu(NicsLUContext *ctx);
 
 /* Multifrontal supernodal complex LU engine (nicslu_mf_complex.c) */
 int  nics_mf_build_complex(NicsLUContext *ctx);
+int  nics_mf_build_complex_from_skel(NicsLUContext *ctx, const NicsSymSkel *skel);
 void nics_mf_free_complex(NicsLUContext *ctx);
 int  nics_mf_factor_complex_serial(NicsLUContext *ctx, const _double_t *ax);
 int  nics_mf_factor_complex_parallel(NicsLUContext *ctx, const _double_t *ax, int threads);
@@ -639,6 +690,7 @@ void nics_mf_sync_complex_to_flat(NicsLUContext *ctx);
 
 /* Extended Real Multifrontal AVX-512F engine for BTF, scaled, and asymmetric real matrices (nicslu_mf_real_ext.c) */
 int  nics_mf_build_real_ext(NicsLUContext *ctx);
+int  nics_mf_build_real_ext_from_skel(NicsLUContext *ctx, const NicsSymSkel *skel);
 void nics_mf_free_real_ext(NicsLUContext *ctx);
 int  nics_mf_factor_real_ext_serial(NicsLUContext *ctx, const _double_t *ax);
 int  nics_mf_factor_real_ext_parallel(NicsLUContext *ctx, const _double_t *ax, int threads);
@@ -710,6 +762,18 @@ int nics_camd_order(
     double dense_thresh,
     _uint_t *perm_out);
 
+int nics_camd_order_w(
+    _uint_t n,
+    const _uint_t *sym_ap,
+    const _uint_t *sym_ai,
+    const _uint_t *cset,
+    _uint_t num_csets,
+    const _uint_t *init_vwgt,
+    _uint_t orig_n,
+    double dense_thresh,
+    _uint_t *perm_out,
+    const volatile int *abort_flag);
+
 #define NICS_ORD_ND 10
 
 int nics_nd_camd_order(
@@ -718,5 +782,15 @@ int nics_nd_camd_order(
     const _uint_t *sym_ai,
     double dense_thresh,
     _uint_t *perm_out);
+
+int nics_nd_camd_order_w(
+    _uint_t n,
+    const _uint_t *sym_ap,
+    const _uint_t *sym_ai,
+    const _uint_t *init_vwgt,
+    _uint_t orig_n,
+    double dense_thresh,
+    _uint_t *perm_out,
+    const volatile int *abort_flag);
 
 #endif /* __NICSLU_INTERNAL_H__ */

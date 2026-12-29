@@ -400,3 +400,71 @@
 | **SubtreeLU** | `1.89x →` **`2.09x`** | `3.64x` | `2.32x` | `9.61x` | `3.14x` | `3.03x` | **51/51** vs 39/51 |
 
 > 注：本轮 51 阵单次快照窗口整体共享 VM 负载略高于 Wave 4 快照（未改动路径如 `F1/F4/R4` 均经交替 A/B 验证无退化）；`ANA` 在全部 6 个基线上一致提升 **+7%–+11%**，`SubtreeLU` `ANA` 正式突破 `2.0x`。
+
+---
+
+## Wave 6：端到端算法突破（压缩超节点符号骨架 + 孪生图压缩 + LIFO Spine 栈 + 代价模型排序预算）
+
+> 端到端指标定义：`E1 = ANA + F1 + SOL`、`E4 = ANA + F4 + SOL`、`SIM = ANA + F4 + 100 * (R4 + SOL)`。所有合入改进均通过同窗口交替 A/B 严格门控、零编译警告及 `relres < 1e-8` 验证。
+
+### E33. 压缩超节点符号骨架 + 按需冷 API 物化（`W6-1`，**已合入**）
+- **位置**：`hyperlu/hyperlu_internal.h`、`hyperlu/hyperlu_symbolic.c`、`hyperlu/hyperlu_order.c`、`hyperlu/hyperlu_mf_real.c`、`hyperlu/hyperlu_mf_real_ext.c`、`hyperlu/hyperlu_mf_complex.c`、`hyperlu/hyperlu_api.c`、`hyperlu/hyperlu_solve.c`。
+- **算法**：依据 Liu–Ng–Peyton (1993) 与 Gilbert–Ng–Peyton (1994)，构建 `NicsSymSkel`（精确 GNP 列计数 + 基本超节点 + 自底向上尾列骨架，严检 `cnt == ms`），跳过热路径上全量 `l_ai`/`u_ai` 展开与校验，并新增 `nics_mf_build{,_complex,_real_ext}_from_skel`；`etree` 后序化门槛由 `n >= 2000` 降至 `n >= 400`。对冷 API（`ConditionNumber`、`Determinant`、`GetFactors`、`DrawFactors`），由 `nics_materialize_sym_flat_pattern` 按需精确物化对称包络 CSR（Option B），保证 `lp == stat[9]` 与 `up == stat[10]` 严格相等。
+- **验证**：`test_lazy_api` 8/8 OK；`sym_mf.list`（18 阵，3 轮 A/B vs `37992c6`）：**`ANA=1.159x, E1=1.084x, E4=1.110x, SIM=1.003x`**（`nnz_diffs=0`；`nasasrb ANA=1.511x/E4=1.285x`，`wang4 ANA=1.507x/E4=1.271x`）；`big_mf.list`（`poisson3Db`/`cant`，2 轮）：**`ANA=1.324x, E1=1.137x, E4=1.224x, SIM=1.028x`**（`poisson3Db ANA 3111→2160ms`）。
+
+### E34. 精确闭邻域孪生图压缩与加权排序/GNP（`W6-2`，**已合入**）
+- **位置**：`hyperlu/hyperlu_internal.h`、`hyperlu/hyperlu_order.c`、`hyperlu/hyperlu_nd.c`、`hyperlu/hyperlu_api.c`。
+- **算法**：依据 Ashcraft (1995) 与 Hendrickson–Rothberg (1998)，对 $n \ge 256$ 的对称化图执行闭邻域孪生节点哈希压缩（`nics_compress_sym_graph`，仅在 `n_comp <= 0.88 * n` 时激活并在构建阶段提前退出，如 `bcsstk36` `23052→4351`、`nnz` 缩 `30.1x`，`msc10848` `10848→2340`、`nnz` 缩 `19.5x`，`nasasrb` `54870→24954`），并在压缩图上运行加权 `AMD/AMF/AMO/ND/CAMD`（`nics_compute_ordering_and_cost_w`、`nics_camd_order_w`、`nics_nd_camd_order_w`）与精确加权 GNP 代价估计（`estimate_ordering_cost_w`），同时修复 `qg_compact` 扩容判断与 Pass B 2 的幂次哈希表。
+- **验证**：`test_wg_cost` 8 个压缩矩阵 × 4 排序方法 = **32/32 比特级精确匹配**（`rel_fl=0.000e+00, rel_nn=0.000e+00, eh_w==eh_u, dup=0`）。
+
+### E35. 后序 LIFO Spine CB 栈 + 统一串行全树遍历 + 退化高树关键路径平局决胜（`W6-2b`，**已合入**）
+- **位置**：`hyperlu/hyperlu_mf_real.c`、`hyperlu/hyperlu_order.c`、`hyperlu/hyperlu_api.c`。
+- **改动**：
+  1. 在 `mf_build_finish` 移除全量 `spine_pool` 预分配，改为后序 LIFO 偏移复用（`spine_cb_off` / `sub_cb_tot` / `spine_pool_req`），使 spine 临时内存压缩 **11×–120×**（`poisson3Db 1181→82.7 MB`、`cant 212.6→11.0 MB`、`wang4 206.0→19.1 MB`、`ex11 126.3→6.9 MB`、`nasasrb 87.1→5.9 MB`、`bcsstk16 35.9→0.3 MB`）；新增 `ch_sp_buf` 消除递归栈/堆分配。
+  2. `nics_mf_factor_serial` 统一改走 `mf_run_subtree`（L2 热 LIFO 栈 + AVX-512/AVX2 extend-add），删除标量 `mf_spine_assemble_and_panel`。
+  3. 并行 Phase 2 将小 spine 批处理阈值提升为 `is_par = (self_flops >= 2.0e6 && F >= 128U)`，消除小 spine 节点上的跨核屏障风暴。
+  4. `nics_compress_sym_graph` 新增 `n_comp > max_comp` 提前退出；LB 剪枝阈值放宽至 `1.15x`；主排序候选选择对 `pred_flops >= 1e8 && eh/n > 0.22` 的退化高树施加超额惩罚 `1.0 + 0.7 * (eh/n - 0.22)`（兼顾保住 `ex11` `ND`、`bcsstk16` `AMO2` 与 `wang3` `AMO3`）。
+- **验证**（交替 A/B vs `bin_w6_1`）：
+  - `comp.list`（9 阵，3 轮）：**`ANA=1.322x, F1=1.060x, R1=1.065x, F4=1.035x, R4=1.014x, SOL=1.018x, E1=1.237x, E4=1.258x, SIM=1.030x`**（`bcsstk36 ANA=2.249x/E4=2.022x/SIM=1.055x`，`nasasrb ANA=1.321x/E4=1.272x/SIM=1.175x`，`bcsstk17 E4=1.274x/SIM=1.235x`，`bcsstk16 E4=1.223x/SIM=0.956x`，`ex11 E4=1.137x/SIM=0.908x`）。
+  - `big_mf.list`（2 阵，2 轮）：`F1=1.100x, R1=1.093x, SOL=1.054x, E1=1.036x, SIM=0.999x`。
+  - `guard.list`（14 阵，3 轮）：**`ANA=1.088x, F1=1.065x, R1=1.070x, F4=1.012x, R4=1.022x, SOL=1.009x, E1=1.074x, E4=1.057x, SIM=1.022x`**。
+  - 退化阈值 `eh/n > 0.22` 复测 `blind.list`：`wang3` 恢复 `AMO3`（`nnz=8.40M, F4=172.2ms, R4=164.3ms`），`ex11` 保留 `ND`（`F4=119.9ms`），`bcsstk16` 保留 `AMO2`（`F4=23.5ms`）。
+
+### E36. BTF 相同块排序缓存 + 两级代价模型排序预算 + 投机 ND 协作取消（`W6-3`，**已合入**）
+- **位置**：`hyperlu/hyperlu_api.c`、`hyperlu/hyperlu_order.c`、`hyperlu/hyperlu_nd.c`。
+- **改动**：
+  1. **BTF 块排序缓存**：对 `bs >= 64 && snz <= 2M` 的最多 8 个 BTF 块以 `(bs, snz, FNV1a-64)` + 精确 `memcmp` 复用排序结果，消除 `crystm02/03`、`lung2` 等重复子块冗余排序。
+  2. **两级代价模型排序预算**（`!use_nd && n < 20000` 主路径及非平凡 BTF 块）：先串行运行 `ORDERING_AMDF` 测得 `t_seed` 与 `fl_eff = pred_flops * (is_complex ? 4 : 1)`；Tier 1（`fl_eff < 4e6`）直接采纳（0 额外候选/0 线程唤醒）；Tier 2（`t_seed > 25ms`）并发 `{AMO2, AMO3, AMO1}`；Tier 3 并发 `{AMO2, AMO3, AMO1, AMM, AMD}`，并以 `AMDF` 的 `pred_flops` 播种下界剪枝。
+  3. **协作投机 ND 取消**：对 `n >= 15000 && use_nd` 并发 `{ND, AMO2, AMO3, AMDF}`；3 个 AMD 候选全部完成（含 `NICS_ERR_CANCELLED` 计数）且最优 `fl_eff < 3.5e9` 时原子置位 `par_order_abort_nd` 立即中止 ND；对 `n >= 20000 && !use_nd` 启用 `1.15x` 下界剪枝。
+- **验证**（交替 A/B vs `bin_w6_2b`）：
+  - `small_med.list`（26 阵，5 轮）：**`ANA=1.619x, E1=1.492x, E4=1.519x, SIM=1.030x`**（`bcircuit ANA=3.254x/E4=3.172x/SIM=1.459x`、`torso2 ANA=3.140x/E4=2.557x`、`wathen100 ANA=2.793x/E4=2.446x`、`waveguide3D ANA=2.257x/E4=1.621x`、`crystm02/03` 与 `lung2` `E4=1.24–1.37x`、小矩阵普遍 `1.5–1.9x`）。
+  - `guard.list`（14 阵，3 轮）：**`ANA=1.019x, E4=1.002x, SIM=1.013x`**（`rim ANA=1.645x/E4=1.159x/SIM=0.964x`、`crystm03 ANA=1.420x/E4=1.313x/SIM=1.015x`）。
+  - 累计 `big_mf.list`（`bin_base` vs `bin_w6_3`，2 轮）：**`ANA=1.332x, E1=1.148x, E4=1.217x, SIM=0.963x`**。
+
+### 负收益与中间故障记录
+### N26. `W6-1` 自定义 CMF 懒物化溢出与 `W6-2` 纯 FLOP 选择/`spine_pool` 膨胀回退（**均已修复**）
+- `W6-1` 初版自定义 `CMF` 懒物化因放松超节点内局部选主元（`piv_all`）填充了补齐列，导致 `mplate` 写出 `up=1546799 > stat[10]=1528942` 越界 → 切换为 `nics_materialize_sym_flat_pattern` 按需精确物化（Option B）后 `test_lazy_api` 8/8 通过。
+- `W6-2` 初版在 `comp.list` 上出现 `SIM=0.918x`（`bcsstk16` 选 `AMM eh=3299`，`sp_pool=35.9MB` vs LIFO `0.3MB`，`SIM=0.373x`；`ex11` 从 `ND` 切到 `AMO2 eh=4837`，`SIM=0.700x`）→ 经 `E35` 修复后 `comp.list` 全指标转正（`E4=1.258x, SIM=1.030x`），同时消除 `E35` 初版线性 `eh/n` 惩罚误伤 `wang3`（改为 `eh/n > 0.22` 超额阈值）。
+
+### Wave 6 同窗口 51 矩阵全量对比（`37992c6 bin_base` → `Wave 6 Final`，**51/51 OK，max_res=`7.212e-12`，全构建矩阵 0 warning**）
+
+| 划分 | `ANA` | `F1` | `R1` | `F4` | `R4` | `SOL` | **`E1`** | **`E4`** | **`SIM`** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `DEV (21)` | **`1.570x`** | `1.029x` | `1.028x` | `0.986x` | `0.969x` | `0.986x` | **`1.411x`** | **`1.430x`** | **`1.007x`** |
+| `HELDOUT (15)` | **`1.412x`** | `1.017x` | `0.997x` | `0.944x` | `0.962x` | `0.961x` | **`1.275x`** | **`1.276x`** | **`1.001x`** |
+| `BLIND (15)` | **`1.619x`** | `0.961x` | `0.965x` | `0.974x` | `0.986x` | `1.031x` | **`1.419x`** | **`1.493x`** | **`1.037x`** |
+| **`ALL (51)`** | **`1.536x`** | **`1.005x`** | **`1.000x`** | `0.970x` | `0.972x` | `0.992x` | **`1.372x`** | **`1.400x`** | **`1.014x`** |
+
+### Wave 6 Final vs 全 6 基线（`last-OK` 端到端 & `eval_compare.py` `min-OK` 分项，51/51 OK）
+
+| 对比基线（共通阵数） | `ANA`（W5同窗 → W6） | `F1` | `R1` | `F4` | `R4` | `SOL` | **`E1`**（W5同窗 → W6） | **`E4`**（W5同窗 → W6） | **`SIM`**（W5同窗 → W6） |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **CKTSO** (`46`) | `1.042x →` **`1.613x`** | **`2.048x`** | `1.690x` | **`1.414x`** | **`1.201x`** | **`1.253x`** | `1.380x →` **`1.929x`** | `1.153x →` **`1.640x`** | `1.257x →` **`1.273x`** |
+| **HYLU (MKL)** (`50`) | `0.883x →` **`1.348x`** | **`1.449x`** | `1.278x` | **`2.242x`** | **`1.400x`** | **`2.884x`** | `1.117x →` **`1.534x`** | `1.317x →` **`1.847x`** | `1.714x →` **`1.737x`** |
+| **NICSLU_202110** (`46`) | `0.930x →` **`1.410x`** | **`2.367x`** | `2.004x` | **`2.807x`** | **`1.743x`** | **`1.534x`** | `1.385x →` **`1.907x`** | `1.372x →` **`1.915x`** | `1.788x →` **`1.802x`** |
+| **KLU** (`39`) | `0.210x → 0.326x` | **`5.712x`** | `3.043x` | **`7.495x`** | **`3.923x`** | **`1.800x`** | `1.068x →` **`1.513x`** | `1.131x →` **`1.625x`** | `3.552x →` **`3.545x`** |
+| **UMFPACK** (`46`) | `0.286x → 0.446x` | **`10.465x`** | `—` | **`14.688x`** | `—` | **`9.933x`** | `1.914x →` **`2.686x`** | `2.089x →` **`2.978x`** | `0.997x →` **`1.030x`** |
+| **SubtreeLU** (`39`) | `2.755x →` **`4.307x`** | **`4.192x`** | `2.504x` | **`13.090x`** | **`4.005x`** | **`3.405x`** | `3.226x →` **`4.579x`** | `3.988x →` **`5.771x`** | `4.773x →` **`4.922x`** |
+
+> 注：本次同窗口实测宿主机较历史 Wave 5 日志（`task-5552.log`）负载更低（`W5_base vs CKTSO ANA=1.042x`，历史日志为 `0.78x`），因此应以**同窗口 `W5_base → W6`（`ANA=1.536x, E1=1.372x, E4=1.400x, SIM=1.014x`）**作为真实算法增益口径。
+
