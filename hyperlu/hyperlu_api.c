@@ -1195,9 +1195,10 @@ int NicsLU_Factorize(INicsLU inst, const _double_t ax[], int threads)
     apply_input_ax(ctx, ax, &csr_ax);
 
     use_t = decide_threads(ctx, threads, 0);
+    int allow_static = (!ctx->static_piv_failed && ctx->cfg[23] != 0.0);
 
     /* Ultra-fast Path 0: Multifrontal supernodal DGEMM / ZGEMM (real, real_ext, and complex)! */
-    if (!ctx->static_piv_failed && ctx->has_sym_lu && ctx->mf_valid &&
+    if (allow_static && ctx->has_sym_lu && ctx->mf_valid &&
         (ctx->is_complex || ctx->mf_is_ext || !ctx->has_static_scale) &&
         ctx->cfg[12] == 0.0 && ctx->cfg[18] <= 0.0)
     {
@@ -1234,11 +1235,12 @@ int NicsLU_Factorize(INicsLU inst, const _double_t ax[], int threads)
             ctx->has_sym_lu = 0;
             ctx->use_flat_lu = 0;
             ctx->static_piv_failed = 1;
+            allow_static = 0;
         }
     }
 
     /* Ultra-fast Path 0.5: Two-Phase Sparse-Prefix + Dense Trailing Schur Complement LU */
-    if (!ctx->static_piv_failed && ctx->has_sym_lu && ctx->tail_dense_valid &&
+    if (allow_static && ctx->has_sym_lu && ctx->tail_dense_valid &&
         ctx->cfg[12] == 0.0 && ctx->cfg[18] <= 0.0)
     {
         double saved_stat15 = ctx->stat[15];
@@ -1254,7 +1256,7 @@ int NicsLU_Factorize(INicsLU inst, const _double_t ax[], int threads)
     }
 
     /* Ultra-fast Path 0.75: Zero-Barrier ETree-Forest Parallel CSR LU */
-    if (use_t > 1 && !ctx->static_piv_failed && ctx->has_sym_lu && ctx->et_csr_valid &&
+    if (use_t > 1 && allow_static && ctx->has_sym_lu && ctx->et_csr_valid &&
         ctx->cfg[12] == 0.0 && ctx->cfg[18] <= 0.0)
     {
         double saved_stat15 = ctx->stat[15];
@@ -1271,7 +1273,7 @@ int NicsLU_Factorize(INicsLU inst, const _double_t ax[], int threads)
     /* Fast Path: real or complex matrix with pre-built static symbolic LU + AVX2+FMA supernodes!
      * Verifies pivot stability (|piv| >= 1e-12 * max) at every step; falls back
      * seamlessly to full Gilbert-Peierls partial pivoting if any pivot is small. */
-    if (!ctx->static_piv_failed && ctx->has_sym_lu && ctx->use_flat_lu)
+    if (allow_static && ctx->has_sym_lu && ctx->use_flat_lu)
     {
         double saved_stat15 = ctx->stat[15];
         if (!ctx->sns && ctx->sn_count == 0) nics_build_supernodes(ctx);
@@ -1300,11 +1302,18 @@ int NicsLU_Factorize(INicsLU inst, const _double_t ax[], int threads)
         /* Stability guard tripped -> fall back to dynamic partial pivoting! */
         ctx->has_sym_lu = 0;
         ctx->static_piv_failed = 1;
+        allow_static = 0;
     }
 
-    if (use_t > 1 && (!ctx->static_piv_failed || ctx->is_complex))
+    if (!allow_static)
     {
-        if (ctx->is_complex && ctx->static_piv_failed)
+        ctx->has_sym_lu = 0;
+        ctx->static_piv_failed = 1;
+    }
+
+    if (use_t > 1 && (allow_static || ctx->is_complex))
+    {
+        if (ctx->is_complex && !allow_static)
         {
             ret = nics_factorize_complex_parallel_dyn(ctx, csr_ax, use_t);
         }

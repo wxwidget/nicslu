@@ -59,6 +59,20 @@ def gm(xs):
     return math.exp(sum(math.log(x) for x in xs) / len(xs))
 
 
+def detect_single_tag(paths):
+    tags = set()
+    for p in paths:
+        if not p:
+            continue
+        with open(p) as f:
+            for line in f:
+                if line.startswith("CSV,"):
+                    ps = line.strip().split(",")
+                    if len(ps) >= 20:
+                        tags.add(ps[1])
+    return next(iter(tags)) if len(tags) == 1 else None
+
+
 def main():
     ap = argparse.ArgumentParser(description="Compare HyperLU against open-source and SOTA solvers")
     ap.add_argument("--title", default="HyperLU Benchmark")
@@ -66,13 +80,27 @@ def main():
     ap.add_argument("--baselines", required=True, help="Comma-separated baseline CSV files (KLU, UMFPACK, NICSLU_202110, CKTSO)")
     args = ap.parse_args()
 
+    hy_paths = args.hyperlu.split(",")
+    hy_data = load_csv(hy_paths)
+    single_tag = detect_single_tag(hy_paths)
+    if single_tag and single_tag not in ("HyperLU", "HYPERLU", "NICSLU_C"):
+        remapped = {}
+        for (sv, nm), rec in hy_data.items():
+            if sv == single_tag:
+                rec = dict(rec)
+                rec["solver"] = "HyperLU"
+                remapped[("HyperLU", nm)] = rec
+            else:
+                remapped[(sv, nm)] = rec
+        hy_data = remapped
+
     D = {}
-    D.update(load_csv(args.hyperlu.split(",")))
+    D.update(hy_data)
     D.update(load_csv(args.baselines.split(",")))
 
     names = []
     seen = set()
-    for p in args.hyperlu.split(","):
+    for p in hy_paths:
         with open(p) as f:
             for line in f:
                 if line.startswith("CSV,"):
@@ -122,21 +150,54 @@ def main():
         idx_f = 3 if base in mt_solvers else 1
         idx_r = 4 if base in mt_solvers else 2
         ana_sp = gm([D[(base, nm)]["vals"][0] / D[("HyperLU", nm)]["vals"][0]
-                     for nm in names if (base, nm) in D and D[(base, nm)]["vals"][0] > 0 and D[("HyperLU", nm)]["vals"][0] > 0])
+                     for nm in names if (base, nm) in D and ("HyperLU", nm) in D and D[(base, nm)]["vals"][0] > 0 and D[("HyperLU", nm)]["vals"][0] > 0])
         f1_sp = gm([D[(base, nm)]["vals"][1] / D[("HyperLU", nm)]["vals"][1]
-                    for nm in names if (base, nm) in D and D[(base, nm)]["vals"][1] > 0 and D[("HyperLU", nm)]["vals"][1] > 0])
+                    for nm in names if (base, nm) in D and ("HyperLU", nm) in D and D[(base, nm)]["vals"][1] > 0 and D[("HyperLU", nm)]["vals"][1] > 0])
         r1_sp = gm([D[(base, nm)]["vals"][2] / D[("HyperLU", nm)]["vals"][2]
-                    for nm in names if (base, nm) in D and D[(base, nm)]["vals"][2] > 0 and D[("HyperLU", nm)]["vals"][2] > 0])
+                    for nm in names if (base, nm) in D and ("HyperLU", nm) in D and D[(base, nm)]["vals"][2] > 0 and D[("HyperLU", nm)]["vals"][2] > 0])
         f4_sp = gm([D[(base, nm)]["vals"][idx_f] / D[("HyperLU", nm)]["vals"][3]
-                    for nm in names if (base, nm) in D and D[(base, nm)]["vals"][idx_f] > 0 and D[("HyperLU", nm)]["vals"][3] > 0])
+                    for nm in names if (base, nm) in D and ("HyperLU", nm) in D and D[(base, nm)]["vals"][idx_f] > 0 and D[("HyperLU", nm)]["vals"][3] > 0])
         r4_sp = gm([D[(base, nm)]["vals"][idx_r] / D[("HyperLU", nm)]["vals"][4]
-                    for nm in names if (base, nm) in D and D[(base, nm)]["vals"][idx_r] > 0 and D[("HyperLU", nm)]["vals"][4] > 0])
+                    for nm in names if (base, nm) in D and ("HyperLU", nm) in D and D[(base, nm)]["vals"][idx_r] > 0 and D[("HyperLU", nm)]["vals"][4] > 0])
         sol_sp = gm([D[(base, nm)]["vals"][5] / D[("HyperLU", nm)]["vals"][5]
-                     for nm in names if (base, nm) in D and D[(base, nm)]["vals"][5] > 0 and D[("HyperLU", nm)]["vals"][5] > 0])
+                     for nm in names if (base, nm) in D and ("HyperLU", nm) in D and D[(base, nm)]["vals"][5] > 0 and D[("HyperLU", nm)]["vals"][5] > 0])
         ok_b = sum(1 for nm in names if (base, nm) in D and D[(base, nm)]["status"] == "OK" and D[(base, nm)]["relres"] < 1e-8)
-        ok_h = sum(1 for nm in names if D[("HyperLU", nm)]["status"] == "OK" and D[("HyperLU", nm)]["relres"] < 1e-8)
+        ok_h = sum(1 for nm in names if ("HyperLU", nm) in D and D[("HyperLU", nm)]["status"] == "OK" and D[("HyperLU", nm)]["relres"] < 1e-8)
         print(f"  vs {base:14s}: ANA={ana_sp:5.2f}x | F1={f1_sp:5.2f}x | R1={r1_sp:5.2f}x | F4={f4_sp:5.2f}x | R4={r4_sp:5.2f}x | Sol={sol_sp:5.2f}x | Pass: HyperLU {ok_h}/{len(names)} vs {base} {ok_b}/{len(names)}")
+
+    print("\nEND-TO-END & REPEATED-REUSE HORIZON SUMMARY (T(K) = Ana + F + K*(RF + Sol), GM Speedup > 1.0x = HyperLU faster):")
+    has_umf = False
+    for base in avail:
+        idx_f = 3 if base in mt_solvers else 1
+        idx_r = 4 if base in mt_solvers else 2
+        if base == "UMFPACK":
+            has_umf = True
+        e1_ratios, e4_ratios = [], []
+        s10_ratios, s100_ratios, s1000_ratios = [], [], []
+        for nm in names:
+            if (base, nm) not in D or ("HyperLU", nm) not in D:
+                continue
+            hv = D[("HyperLU", nm)]["vals"]
+            bv = D[(base, nm)]["vals"]
+            if hv[0] > 0 and hv[1] > 0 and hv[5] > 0 and bv[0] > 0 and bv[1] > 0 and bv[5] > 0:
+                e1_ratios.append((bv[0] + bv[1] + bv[5]) / (hv[0] + hv[1] + hv[5]))
+            if hv[0] > 0 and hv[3] > 0 and hv[5] > 0 and bv[0] > 0 and bv[idx_f] > 0 and bv[5] > 0:
+                e4_ratios.append((bv[0] + bv[idx_f] + bv[5]) / (hv[0] + hv[3] + hv[5]))
+            rf_b = bv[idx_r] if bv[idx_r] > 0 else (bv[idx_f] if (base == "UMFPACK" and bv[idx_f] > 0) else -1.0)
+            if hv[0] > 0 and hv[3] > 0 and hv[4] > 0 and hv[5] > 0 and bv[0] > 0 and bv[idx_f] > 0 and rf_b > 0 and bv[5] > 0:
+                for k, lst in ((10, s10_ratios), (100, s100_ratios), (1000, s1000_ratios)):
+                    tb = bv[0] + bv[idx_f] + k * (rf_b + bv[5])
+                    th = hv[0] + hv[3] + k * (hv[4] + hv[5])
+                    lst.append(tb / th)
+        print(
+            f"  vs {base:14s}: E1={gm(e1_ratios):5.2f}x | E4={gm(e4_ratios):5.2f}x | "
+            f"SIM10={gm(s10_ratios):5.2f}x | SIM100={gm(s100_ratios):5.2f}x | "
+            f"SIM1000={gm(s1000_ratios):5.2f}x | n={len(s100_ratios)}"
+        )
+    if has_umf:
+        print("  Note: UMFPACK has no refactor API, so RF uses F1 (full numeric factorization per step).")
 
 
 if __name__ == "__main__":
     main()
+

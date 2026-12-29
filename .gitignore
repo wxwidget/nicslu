@@ -18,4 +18,7 @@ __pycache__/
 *.pyc
 hyperlu/benchmarks/bench_hylu
 hyperlu/benchmarks/bench_subtreelu
+hyperlu/benchmarks/bench_reuse
+hyperlu/benchmarks/bench_reuse_suitesparse
+hyperlu/benchmarks/bench_reuse_dlopen
 hyperlu/benchmarks/third_party/
