@@ -438,6 +438,7 @@ void nics_reset_factors(NicsLUContext *ctx)
         memset(ctx->rows, 0, (size_t)ctx->n * sizeof(NicsRowFactor));
     }
     nics_free_supernodes(ctx);
+    nics_inc_invalidate_pattern(ctx);
     ctx->use_flat_lu = 0;
     ctx->has_sym_deps = 0;
     ctx->sym_lu_exact_sym = 0;

@@ -32,6 +32,18 @@ static void run_worker_job(NicsThreadWork *ws, NicsJobType job)
         return;
     }
 
+    if (job == NICS_JOB_MF_PARTIAL)
+    {
+        nics_mf_partial_worker_entry(ctx, ws->tid);
+        return;
+    }
+
+    if (job == NICS_JOB_MF_MWB)
+    {
+        nics_mf_mwb_worker_entry(ctx, ws->tid);
+        return;
+    }
+
     if (job == NICS_JOB_MF_SOLVE_REAL)
     {
         nics_mf_solve_worker_entry(ctx, ws->tid);

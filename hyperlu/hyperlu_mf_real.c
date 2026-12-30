@@ -51,6 +51,7 @@ typedef struct NicsMFSN
     double *U;          /* bs * m_ld  row-major */
     double *L;          /* m  * bs_ld row-major */
     double *spine_cb;   /* allocated ONLY for spine nodes (cb_ld = m_ld) */
+    double *lazy_cb;    /* persistent per-spine CB buffer allocated lazily on partial refactor */
     size_t  spine_cb_off;
     int     is_spine;
     int     subtree_id; /* >= 0 if inside a coarse leaf subtree */
@@ -116,6 +117,30 @@ typedef struct NicsMFPlan
     const double *solve_b;
     double      *solve_x;
     int          solve_ready;       /* 1 if built, -1 if disabled */
+
+    /* Lazy persistent spine-CB partial recompute state (Wave 7) */
+    double      *lazy_spine_pool;
+    size_t       lazy_spine_pool_sz;
+    int          lazy_cb_valid;
+    int          sub_cbs_valid;
+    uint8_t     *dirty_sn;
+    _uint_t     *dirty_subs;
+    _uint_t      n_dirty_subs;
+    int          par_partial_mode;  /* 0=normal, 1=refresh lazy_cb, 2=partial dirty only, 3=subtree skip only */
+
+    /* Sparse-Tree Middle-Woodbury state (Wave 7b) */
+    double       total_flops;
+    double      *mwb_ws[256];
+    _uint_t     *mwb_path[256];
+    const _uint_t *mwb_steps;
+    const uint8_t *mwb_is_ut;
+    int          mwb_n_tasks;
+    _uint_t    **mwb_out_sns;
+    double     **mwb_out_vals;
+    _uint_t     *mwb_out_nsn;
+    _uint_t     *mwb_out_len;
+    _Alignas(64) volatile int mwb_next_task;
+    _Alignas(64) volatile int mwb_err;
 } NicsMFPlan;
 
 /* ============================================================================
@@ -648,6 +673,8 @@ void nics_mf_free(NicsLUContext *ctx)
         free(p->cb_stacks[i]);
         free(p->front_bufs[i]);
         free(p->solve_acc[i]);
+        free(p->mwb_ws[i]);
+        free(p->mwb_path[i]);
     }
     free(p->r2s);
     free(p->sns);
@@ -665,9 +692,21 @@ void nics_mf_free(NicsLUContext *ctx)
     free(p->solve_spine_rows);
     free(p->solve_sub_off);
     free(p->solve_sub_sns);
+    free(p->lazy_spine_pool);
+    free(p->dirty_sn);
+    free(p->dirty_subs);
     free(p);
     ctx->mf_plan = NULL;
     ctx->mf_valid = 0;
+}
+
+void nics_mf_invalidate_lazy_cb(NicsLUContext *ctx)
+{
+    NicsMFPlan *p;
+    if (!ctx || !ctx->mf_plan || ctx->mf_is_complex || ctx->mf_is_ext) return;
+    p = (NicsMFPlan *)ctx->mf_plan;
+    p->lazy_cb_valid = 0;
+    p->sub_cbs_valid = 0;
 }
 
 static void mf_mark_spine(NicsMFPlan *p, _uint_t s)
@@ -1506,6 +1545,8 @@ int nics_mf_factor_serial(NicsLUContext *ctx, const _double_t *ax)
         }
     }
 
+    p->sub_cbs_valid = 0;
+    p->lazy_cb_valid = 0;
     ctx->det_valid = 0;
     ctx->stat[15] += 1.0;
     return NICS_OK;
@@ -1704,6 +1745,11 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
     }
     mf_barrier_wait(p, n_act, &my_gen);
 
+    int pmode = p->par_partial_mode;
+    int skip_clean_subs = (pmode == 2 || pmode == 3 || (pmode == 1 && p->sub_cbs_valid));
+    int use_lazy_cb = (pmode == 1 || pmode == 2);
+    int sub_limit = skip_clean_subs ? (int)p->n_dirty_subs : (int)p->n_subtrees;
+
     /* Phase 1: Lock-free coarse LPT subtrees (ZERO mutexes, L2-hot CB stacks!) */
     for (;;)
     {
@@ -1714,8 +1760,8 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
         int rc;
         if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
         idx = __atomic_fetch_add(&p->par_next_sub, 1, __ATOMIC_RELAXED);
-        if (idx >= (int)p->n_subtrees) break;
-        s = p->subtrees[idx];
+        if (idx >= sub_limit) break;
+        s = skip_clean_subs ? p->dirty_subs[idx] : p->subtrees[idx];
         sn = &p->sns[s];
         rc = mf_run_subtree(ctx, p, s, tid, ax, check_stab, 0, &sp_out);
         if (rc != NICS_OK)
@@ -1737,12 +1783,14 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
         {
             _uint_t s = p->spine_order[i];
             NicsMFSN *sn = &p->sns[s];
+            if (pmode == 2 && !p->dirty_sn[s]) continue;
             _uint_t bs = sn->bs, m = sn->m, F = bs + m;
             _uint_t ld = (F + 3U) & ~3U;
             double *M = p->front_bufs[0];
+            double *dst_cb = use_lazy_cb ? sn->lazy_cb : sn->spine_cb;
             const _uint_t PB = 32U;
             _uint_t b0;
-            int is_par = (sn->self_flops >= 2.0e6 && F >= 128U);
+            int is_par = (sn->self_flops >= 2.0e6 && F >= 128U && n_act > 1);
 
             if (!is_par)
             {
@@ -1759,7 +1807,8 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
                     for (ci = 0; ci < sn->nchild; ++ci)
                     {
                         const NicsMFSN *ch = &p->sns[p->children[sn->ch_off + ci]];
-                        mf_extend_add_rows(M, ld, ch->spine_cb, ch->m_ld, ch->rel, ch->m, 0, ch->m);
+                        const double *ch_cb = (use_lazy_cb && ch->is_spine) ? ch->lazy_cb : ch->spine_cb;
+                        mf_extend_add_rows(M, ld, ch_cb, ch->m_ld, ch->rel, ch->m, 0, ch->m);
                     }
                     rc = mf_panel_and_copy(ctx, p, sn, M, ld, ax, check_stab, &p->par_sing_row);
                     if (rc != NICS_OK)
@@ -1767,7 +1816,7 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
                         int exp = NICS_OK;
                         __atomic_compare_exchange_n(&p->par_error, &exp, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
                     }
-                    else if (m > 0 && sn->spine_cb)
+                    else if (m > 0 && dst_cb)
                     {
                         _uint_t last_b0 = (bs > 0) ? (((bs - 1U) / 32U) * 32U) : 0;
                         mf_dgemm_sub(M + (size_t)bs * ld + bs, ld,
@@ -1775,7 +1824,7 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
                                      M + (size_t)last_b0 * ld + bs, ld,
                                      0, m, 0, m, bs - last_b0);
                         for (r = 0; r < m; ++r)
-                            memcpy(sn->spine_cb + (size_t)r * sn->m_ld, M + (size_t)(bs + r) * ld + bs, (size_t)m * sizeof(double));
+                            memcpy(dst_cb + (size_t)r * sn->m_ld, M + (size_t)(bs + r) * ld + bs, (size_t)m * sizeof(double));
                     }
                 }
                 synced = 0;
@@ -1815,13 +1864,14 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
             for (ci = 0; ci < sn->nchild; ++ci)
             {
                 const NicsMFSN *ch = &p->sns[p->children[sn->ch_off + ci]];
+                const double *ch_cb = (use_lazy_cb && ch->is_spine) ? ch->lazy_cb : ch->spine_cb;
                 _uint_t cm = ch->m;
                 if (cm >= 32U)
                 {
                     _uint_t r0 = ((_uint_t)tid * cm) / (_uint_t)n_act;
                     _uint_t r1 = ((_uint_t)(tid + 1) * cm) / (_uint_t)n_act;
                     if (r0 < r1)
-                        mf_extend_add_rows(M, ld, ch->spine_cb, ch->m_ld, ch->rel, cm, r0, r1);
+                        mf_extend_add_rows(M, ld, ch_cb, ch->m_ld, ch->rel, cm, r0, r1);
                     mf_barrier_wait(p, n_act, &my_gen);
                 }
             }
@@ -1831,7 +1881,10 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
                 {
                     const NicsMFSN *ch = &p->sns[p->children[sn->ch_off + ci]];
                     if (ch->m < 32U && ch->m > 0)
-                        mf_extend_add_rows(M, ld, ch->spine_cb, ch->m_ld, ch->rel, ch->m, 0, ch->m);
+                    {
+                        const double *ch_cb = (use_lazy_cb && ch->is_spine) ? ch->lazy_cb : ch->spine_cb;
+                        mf_extend_add_rows(M, ld, ch_cb, ch->m_ld, ch->rel, ch->m, 0, ch->m);
+                    }
                 }
             }
         }
@@ -2039,12 +2092,12 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
                                      M + (size_t)b1 * ld + b0, ld,
                                      M + (size_t)b0 * ld + b1, ld,
                                      r0, r1, 0, ncol, b1 - b0);
-                        /* If last panel, immediately copy this thread's CB slice into spine_cb! */
-                        if (b1 == bs && m > 0 && sn->spine_cb)
+                        /* If last panel, immediately copy this thread's CB slice into dst_cb! */
+                        if (b1 == bs && m > 0 && dst_cb)
                         {
                             _uint_t r;
                             for (r = r0; r < r1; ++r)
-                                memcpy(sn->spine_cb + (size_t)r * sn->m_ld, M + (size_t)(bs + r) * ld + bs, (size_t)m * sizeof(double));
+                                memcpy(dst_cb + (size_t)r * sn->m_ld, M + (size_t)(bs + r) * ld + bs, (size_t)m * sizeof(double));
                         }
                     }
                 }
@@ -2079,6 +2132,11 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
     }
 }
 
+void nics_mf_partial_worker_entry(NicsLUContext *ctx, int tid)
+{
+    nics_mf_worker_entry(ctx, tid);
+}
+
 int nics_mf_factor_parallel(NicsLUContext *ctx, const _double_t *ax, int threads)
 {
     NicsMFPlan *p = (NicsMFPlan *)ctx->mf_plan;
@@ -2087,6 +2145,7 @@ int nics_mf_factor_parallel(NicsLUContext *ctx, const _double_t *ax, int threads
     rc = mf_ensure_subtree_cbs(p);
     if (rc != NICS_OK) return rc;
 
+    p->par_partial_mode = 0;
     p->par_ax = ax;
     p->par_next_sub = 0;
     p->par_barrier_cnt = 0;
@@ -2098,12 +2157,203 @@ int nics_mf_factor_parallel(NicsLUContext *ctx, const _double_t *ax, int threads
     nics_parallel_dispatch(ctx, NICS_JOB_MF_REAL);
     if (p->par_error != NICS_OK)
     {
+        p->sub_cbs_valid = 0;
+        p->lazy_cb_valid = 0;
         ctx->stat[18] = (double)p->par_sing_row;
         return p->par_error;
     }
 
+    p->sub_cbs_valid = 1;
+    p->lazy_cb_valid = 0;
     ctx->det_valid = 0;
     ctx->stat[15] += 1.0;
+    return NICS_OK;
+}
+
+int nics_mf_factor_partial_real(
+    NicsLUContext *ctx,
+    const _double_t *ax,
+    int threads,
+    const _uint_t *chg_rows,
+    _uint_t n_chg_rows,
+    const _uint_t *chg_cols,
+    _uint_t n_chg_cols,
+    int *did_partial)
+{
+    NicsMFPlan *p = ctx ? (NicsMFPlan *)ctx->mf_plan : NULL;
+    _uint_t i, nd = 0;
+    double dirty_fl = 0.0, total_fl = 0.0;
+    double dirty_sub_fl = 0.0, total_sub_fl = 0.0;
+    double dirty_sp_fl = 0.0, total_sp_fl = 0.0;
+    int mode = 0;
+    int rc, use_t;
+
+    if (did_partial) *did_partial = 0;
+    if (!p || ctx->mf_is_complex || ctx->mf_is_ext || p->n_subtrees == 0 || p->nsn == 0)
+        return NICS_OK;
+    if (!ctx->row_inv || !ctx->col_to_step)
+        return NICS_OK;
+
+    if (!p->dirty_sn)
+    {
+        p->dirty_sn = (uint8_t *)calloc((size_t)p->nsn, sizeof(uint8_t));
+        if (!p->dirty_sn) return NICS_OK;
+    }
+    if (!p->dirty_subs)
+    {
+        p->dirty_subs = (_uint_t *)malloc((size_t)p->n_subtrees * sizeof(_uint_t));
+        if (!p->dirty_subs) return NICS_OK;
+    }
+
+    memset(p->dirty_sn, 0, (size_t)p->nsn * sizeof(uint8_t));
+    for (i = 0; i < n_chg_rows; ++i)
+    {
+        _uint_t s = p->r2s[ctx->row_inv[chg_rows[i]]];
+        while (s != NICS_EMPTY && !p->dirty_sn[s])
+        {
+            p->dirty_sn[s] = 1;
+            s = p->sns[s].parent;
+        }
+    }
+    for (i = 0; i < n_chg_cols; ++i)
+    {
+        _uint_t s = p->r2s[ctx->col_to_step[chg_cols[i]]];
+        while (s != NICS_EMPTY && !p->dirty_sn[s])
+        {
+            p->dirty_sn[s] = 1;
+            s = p->sns[s].parent;
+        }
+    }
+
+    for (i = 0; i < p->nsn; ++i)
+    {
+        const NicsMFSN *sn = &p->sns[i];
+        double fl = sn->self_flops;
+        total_fl += fl;
+        if (p->dirty_sn[i]) dirty_fl += fl;
+        if (sn->is_spine)
+        {
+            total_sp_fl += fl;
+            if (p->dirty_sn[i]) dirty_sp_fl += fl;
+        }
+        else
+        {
+            total_sub_fl += fl;
+            if (p->dirty_sn[i]) dirty_sub_fl += fl;
+        }
+    }
+    if (total_fl <= 0.0)
+        return NICS_OK;
+
+    if (dirty_fl < 0.55 * total_fl && (total_sp_fl <= 0.0 || dirty_sp_fl < 0.75 * total_sp_fl))
+    {
+        int pool_ok = 1;
+        /* Lazily allocate persistent per-spine CB pool ONLY when warm spine reuse qualifies */
+        if (!p->lazy_spine_pool)
+        {
+            size_t need = 0, off = 0;
+            const size_t cap = (size_t)32ULL * 1024ULL * 1024ULL; /* 256 MB */
+            void *np = NULL;
+            for (i = 0; i < p->n_spine; ++i)
+            {
+                const NicsMFSN *sn = &p->sns[p->spine_order[i]];
+                if (sn->m > 0) need += (size_t)sn->m * sn->m_ld;
+            }
+            if (need > cap)
+            {
+                pool_ok = 0;
+            }
+            else if (need > 0)
+            {
+                if (posix_memalign(&np, 64, need * sizeof(double)) != 0)
+                {
+                    pool_ok = 0;
+                }
+                else
+                {
+                    p->lazy_spine_pool = (double *)np;
+                    p->lazy_spine_pool_sz = need;
+                    for (i = 0; i < p->n_spine; ++i)
+                    {
+                        NicsMFSN *sn = &p->sns[p->spine_order[i]];
+                        if (sn->m > 0)
+                        {
+                            sn->lazy_cb = p->lazy_spine_pool + off;
+                            off += (size_t)sn->m * sn->m_ld;
+                        }
+                        else
+                        {
+                            sn->lazy_cb = NULL;
+                        }
+                    }
+                }
+            }
+        }
+        if (pool_ok)
+            mode = (p->lazy_cb_valid && p->sub_cbs_valid) ? 2 : 1;
+    }
+
+    if (mode == 0 && p->sub_cbs_valid && dirty_fl < 0.80 * total_fl &&
+        (total_sub_fl - dirty_sub_fl) >= 0.15 * total_fl)
+    {
+        mode = 3; /* subtree-skip-only: ZERO lazy_cb allocation/copy! */
+    }
+
+    if (mode == 0)
+        return NICS_OK;
+
+    rc = mf_ensure_subtree_cbs(p);
+    if (rc != NICS_OK) return rc;
+
+    for (i = 0; i < p->n_subtrees; ++i)
+    {
+        _uint_t s = p->subtrees[i];
+        if (p->dirty_sn[s]) p->dirty_subs[nd++] = s;
+    }
+    p->n_dirty_subs = nd;
+
+    p->par_partial_mode = mode;
+    p->par_ax = ax;
+    p->par_next_sub = 0;
+    p->par_barrier_cnt = 0;
+    p->par_barrier_gen = 0;
+    p->par_barrier_waiters = 0;
+    p->par_error = NICS_OK;
+
+    use_t = (threads > 1 && ctx->threads_created && ctx->pool_size > 1) ? threads : 1;
+    if (use_t > ctx->pool_size) use_t = ctx->pool_size > 0 ? ctx->pool_size : 1;
+    ctx->active_threads = use_t;
+
+    if (use_t > 1)
+    {
+        nics_parallel_dispatch(ctx, NICS_JOB_MF_PARTIAL);
+    }
+    else
+    {
+        int old_wa = ctx->workers_active;
+        ctx->workers_active = 1;
+        nics_mf_worker_entry(ctx, 0);
+        ctx->workers_active = old_wa;
+    }
+    p->par_partial_mode = 0;
+
+    if (p->par_error != NICS_OK)
+    {
+        p->sub_cbs_valid = 0;
+        p->lazy_cb_valid = 0;
+        ctx->stat[18] = (double)p->par_sing_row;
+        if (did_partial) *did_partial = 1;
+        return p->par_error;
+    }
+
+    p->sub_cbs_valid = 1;
+    p->lazy_cb_valid = (mode == 1 || mode == 2) ? 1 : 0;
+    ctx->mf_dirty = 1;
+    ctx->sn_dirty = 0;
+    ctx->det_valid = 0;
+    ctx->cond_buf_valid = 0;
+    ctx->stat[15] += 1.0;
+    if (did_partial) *did_partial = 1;
     return NICS_OK;
 }
 
@@ -2517,6 +2767,13 @@ void nics_mf_solve_worker_entry(NicsLUContext *ctx, int tid)
         }
     }
 
+    /* Middle-Woodbury correction: L (I + U_hat M V_hat^T) U (only when active) */
+    if (nics_inc_mwb_active(ctx))
+    {
+        if (tid == 0) nics_inc_mwb_apply_y(ctx, y);
+        mf_barrier_wait(p, n_act, &my_gen);
+    }
+
     /* 5. Backward U Phase 1: spine nodes in reverse postorder (coalesced small runs + 4-row U12) */
     for (i = p->n_spine; i > 0; )
     {
@@ -2745,6 +3002,8 @@ int nics_mf_solve_real(NicsLUContext *ctx, const double *b, double *x, int trans
             if (m > 0)
                 mf_l21_4row(L, bld, y + s0, bs, 0, m, cols, y, NULL, NULL);
         }
+        if (nics_inc_mwb_active(ctx))
+            nics_inc_mwb_apply_y(ctx, y);
         for (s = p->nsn; s > 0; --s)
         {
             const NicsMFSN *sn = &p->sns[s - 1];
@@ -3030,4 +3289,339 @@ void nics_mf_sync_to_flat_lu(NicsLUContext *ctx)
         free(l_cur);
     }
     ctx->mf_dirty = 0;
+}
+
+/* ============================================================================
+ * Sparse-Tree Middle-Woodbury Helpers (Wave 7b)
+ *   For real MF: A = L U + U_s M V_s^T = L (I + U_hat M V_hat^T) U
+ *   where U_hat[:, i] = L^{-1} e_{step_r} and V_hat[:, j] = U^{-T} e_{step_c}.
+ *   Because L and U follow the elimination tree, each basis vector is nonzero
+ *   ONLY on the ancestor path from r2s[step] to the tree root!
+ * ============================================================================ */
+
+double nics_mf_mwb_path_flops(NicsLUContext *ctx, _uint_t step_k, double *out_total_fl)
+{
+    NicsMFPlan *p = ctx ? (NicsMFPlan *)ctx->mf_plan : NULL;
+    _uint_t s, i;
+    double fl = 0.0;
+
+    if (!p || !p->r2s || step_k >= p->n)
+    {
+        if (out_total_fl) *out_total_fl = 0.0;
+        return 1e300;
+    }
+    if (p->total_flops <= 0.0)
+    {
+        double tot = 0.0;
+        for (i = 0; i < p->nsn; ++i)
+            tot += p->sns[i].self_flops;
+        p->total_flops = tot;
+    }
+    if (out_total_fl) *out_total_fl = p->total_flops;
+
+    s = p->r2s[step_k];
+    while (s != NICS_EMPTY)
+    {
+        const NicsMFSN *sn = &p->sns[s];
+        fl += (double)sn->bs * ((double)sn->bs + 2.0 * (double)sn->m);
+        s = sn->parent;
+    }
+    return fl;
+}
+
+static int mf_mwb_solve_one(
+    const NicsLUContext *ctx,
+    const NicsMFPlan *p,
+    _uint_t step_k,
+    int is_ut,
+    _uint_t *path,
+    double *ws,
+    _uint_t **out_sns,
+    double **out_vals,
+    _uint_t *out_nsn,
+    _uint_t *out_len)
+{
+    _uint_t s = p->r2s[step_k];
+    _uint_t plen = 0, tot_len = 0, pi, off = 0;
+    _uint_t *sns_arr;
+    double *vals_arr;
+    const double *diag_inv = ctx->diag_inv;
+
+    while (s != NICS_EMPTY)
+    {
+        if (plen >= p->nsn) return NICS_ERR_ARGUMENT;
+        if (plen > 0 && s <= path[plen - 1]) return NICS_ERR_ARGUMENT;
+        path[plen++] = s;
+        tot_len += p->sns[s].bs;
+        s = p->sns[s].parent;
+    }
+    if (plen == 0) return NICS_ERR_ARGUMENT;
+
+    sns_arr = (_uint_t *)malloc((size_t)plen * sizeof(_uint_t));
+    vals_arr = (double *)malloc((tot_len ? (size_t)tot_len : 1U) * sizeof(double));
+    if (!sns_arr || !vals_arr)
+    {
+        free(sns_arr);
+        free(vals_arr);
+        return NICS_ERR_OOM;
+    }
+
+    for (pi = 0; pi < plen; ++pi)
+    {
+        const NicsMFSN *sn = &p->sns[path[pi]];
+        memset(ws + sn->s0, 0, (size_t)sn->bs * sizeof(double));
+    }
+    ws[step_k] = 1.0;
+
+    if (!is_ut)
+    {
+        for (pi = 0; pi < plen; ++pi)
+        {
+            const NicsMFSN *sn = &p->sns[path[pi]];
+            _uint_t s0 = sn->s0, bs = sn->bs, m = sn->m, bld = sn->bs_ld;
+            _uint_t r0 = (pi == 0) ? (step_k - s0) : 0U;
+            _uint_t r, c, i;
+            if (bs == 1U)
+            {
+                double ys = ws[s0];
+                const _uint_t *cols = sn->cols;
+                const double *L = sn->L;
+                for (i = 0; i < m; ++i)
+                    ws[cols[i]] -= L[(size_t)i * bld] * ys;
+            }
+            else
+            {
+                const double *D = sn->D;
+                for (r = (pi == 0) ? (r0 + 1U) : 1U; r < bs; ++r)
+                {
+                    const double *dr = D + (size_t)r * bld;
+                    _uint_t len = r - r0;
+                    if (len >= 16U)
+                    {
+                        ws[s0 + r] -= mf_dot_pd(dr + r0, ws + s0 + r0, len);
+                    }
+                    else
+                    {
+                        double v = ws[s0 + r];
+                        for (c = r0; c < r; ++c) v -= dr[c] * ws[s0 + c];
+                        ws[s0 + r] = v;
+                    }
+                }
+                if (m > 0)
+                {
+                    const double *L = sn->L;
+                    const _uint_t *cols = sn->cols;
+                    if (r0 == 0U)
+                    {
+                        mf_l21_4row(L, bld, ws + s0, bs, 0, m, cols, ws, NULL, NULL);
+                    }
+                    else
+                    {
+                        _uint_t len = bs - r0;
+                        for (i = 0; i < m; ++i)
+                            ws[cols[i]] -= mf_dot_pd(L + (size_t)i * bld + r0, ws + s0 + r0, len);
+                    }
+                }
+            }
+            sns_arr[pi] = path[pi];
+            memcpy(vals_arr + off, ws + s0, (size_t)bs * sizeof(double));
+            off += bs;
+        }
+    }
+    else
+    {
+        for (pi = 0; pi < plen; ++pi)
+        {
+            const NicsMFSN *sn = &p->sns[path[pi]];
+            _uint_t s0 = sn->s0, bs = sn->bs, m = sn->m, bld = sn->bs_ld, uld = sn->m_ld;
+            _uint_t r0 = (pi == 0) ? (step_k - s0) : 0U;
+            _uint_t r, c, i;
+            const double *D = sn->D;
+            const double *U = sn->U;
+            const _uint_t *cols = sn->cols;
+            for (r = r0; r < bs; ++r)
+            {
+                double yr = ws[s0 + r] * diag_inv[s0 + r];
+                ws[s0 + r] = yr;
+                if (yr != 0.0)
+                {
+                    const double *dr = D + (size_t)r * bld;
+                    for (c = r + 1U; c < bs; ++c)
+                        ws[s0 + c] -= dr[c] * yr;
+                    if (m > 0)
+                    {
+                        const double *ur = U + (size_t)r * uld;
+                        for (i = 0; i < m; ++i)
+                            ws[cols[i]] -= ur[i] * yr;
+                    }
+                }
+            }
+            sns_arr[pi] = path[pi];
+            memcpy(vals_arr + off, ws + s0, (size_t)bs * sizeof(double));
+            off += bs;
+        }
+    }
+
+    *out_sns = sns_arr;
+    *out_vals = vals_arr;
+    *out_nsn = plen;
+    *out_len = tot_len;
+    return NICS_OK;
+}
+
+double nics_mf_mwb_vec_dot(
+    const NicsLUContext *ctx,
+    const _uint_t *sns_a, const double *vals_a, _uint_t n_a,
+    const _uint_t *sns_b, const double *vals_b, _uint_t n_b)
+{
+    const NicsMFPlan *p = (const NicsMFPlan *)ctx->mf_plan;
+    _uint_t ia = 0, ib = 0, off_a = 0, off_b = 0;
+    double sum = 0.0;
+    while (ia < n_a && ib < n_b)
+    {
+        _uint_t sa = sns_a[ia], sb = sns_b[ib];
+        if (sa == sb)
+        {
+            _uint_t bs = p->sns[sa].bs;
+            sum += mf_dot_pd(vals_a + off_a, vals_b + off_b, bs);
+            off_a += bs;
+            off_b += bs;
+            ia++;
+            ib++;
+        }
+        else if (sa < sb)
+        {
+            off_a += p->sns[sa].bs;
+            ia++;
+        }
+        else
+        {
+            off_b += p->sns[sb].bs;
+            ib++;
+        }
+    }
+    return sum;
+}
+
+double nics_mf_mwb_vec_dot_y(
+    const NicsLUContext *ctx,
+    const _uint_t *sns, const double *vals, _uint_t n_sn,
+    const double *y)
+{
+    const NicsMFPlan *p = (const NicsMFPlan *)ctx->mf_plan;
+    _uint_t i, off = 0;
+    double sum = 0.0;
+    for (i = 0; i < n_sn; ++i)
+    {
+        const NicsMFSN *sn = &p->sns[sns[i]];
+        _uint_t bs = sn->bs;
+        sum += mf_dot_pd(vals + off, y + sn->s0, bs);
+        off += bs;
+    }
+    return sum;
+}
+
+void nics_mf_mwb_vec_axpy_y(
+    const NicsLUContext *ctx,
+    const _uint_t *sns, const double *vals, _uint_t n_sn,
+    double alpha, double *y)
+{
+    const NicsMFPlan *p = (const NicsMFPlan *)ctx->mf_plan;
+    _uint_t i, off = 0;
+    if (alpha == 0.0) return;
+    for (i = 0; i < n_sn; ++i)
+    {
+        const NicsMFSN *sn = &p->sns[sns[i]];
+        _uint_t bs = sn->bs, c = 0;
+        double * __restrict dst = y + sn->s0;
+        const double * __restrict src = vals + off;
+#if defined(__AVX2__) && defined(__FMA__)
+        if (bs >= 4U)
+        {
+            __m256d av = _mm256_set1_pd(alpha);
+            for (; c + 3U < bs; c += 4U)
+                _mm256_storeu_pd(dst + c, _mm256_fnmadd_pd(av, _mm256_loadu_pd(src + c), _mm256_loadu_pd(dst + c)));
+        }
+#endif
+        for (; c < bs; ++c) dst[c] -= alpha * src[c];
+        off += bs;
+    }
+}
+
+void nics_mf_mwb_worker_entry(NicsLUContext *ctx, int tid)
+{
+    NicsMFPlan *p = (NicsMFPlan *)ctx->mf_plan;
+    if (!p || tid < 0 || tid >= 256) return;
+
+    if (!p->mwb_ws[tid])
+        p->mwb_ws[tid] = (double *)malloc((p->n ? (size_t)p->n : 1U) * sizeof(double));
+    if (!p->mwb_path[tid])
+        p->mwb_path[tid] = (_uint_t *)malloc((p->nsn ? (size_t)p->nsn : 1U) * sizeof(_uint_t));
+    if (!p->mwb_ws[tid] || !p->mwb_path[tid])
+    {
+        int exp = NICS_OK;
+        __atomic_compare_exchange_n(&p->mwb_err, &exp, NICS_ERR_OOM, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        return;
+    }
+
+    for (;;)
+    {
+        int idx, rc;
+        if (__atomic_load_n(&p->mwb_err, __ATOMIC_RELAXED) != NICS_OK) break;
+        idx = __atomic_fetch_add(&p->mwb_next_task, 1, __ATOMIC_RELAXED);
+        if (idx >= p->mwb_n_tasks) break;
+        rc = mf_mwb_solve_one(ctx, p,
+                              p->mwb_steps[idx], (int)p->mwb_is_ut[idx],
+                              p->mwb_path[tid], p->mwb_ws[tid],
+                              &p->mwb_out_sns[idx], &p->mwb_out_vals[idx],
+                              &p->mwb_out_nsn[idx], &p->mwb_out_len[idx]);
+        if (rc != NICS_OK)
+        {
+            int exp = NICS_OK;
+            __atomic_compare_exchange_n(&p->mwb_err, &exp, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            break;
+        }
+    }
+}
+
+int nics_mf_mwb_run_batch(
+    NicsLUContext *ctx, int threads,
+    const _uint_t *steps, const uint8_t *is_ut, int n_tasks,
+    _uint_t **out_sns, double **out_vals, _uint_t *out_nsn, _uint_t *out_len)
+{
+    NicsMFPlan *p = ctx ? (NicsMFPlan *)ctx->mf_plan : NULL;
+    int i, use_t;
+    if (!p || n_tasks <= 0) return NICS_OK;
+
+    for (i = 0; i < n_tasks; ++i)
+    {
+        out_sns[i] = NULL;
+        out_vals[i] = NULL;
+        out_nsn[i] = 0;
+        out_len[i] = 0;
+    }
+
+    p->mwb_steps = steps;
+    p->mwb_is_ut = is_ut;
+    p->mwb_n_tasks = n_tasks;
+    p->mwb_out_sns = out_sns;
+    p->mwb_out_vals = out_vals;
+    p->mwb_out_nsn = out_nsn;
+    p->mwb_out_len = out_len;
+    p->mwb_next_task = 0;
+    p->mwb_err = NICS_OK;
+
+    if (n_tasks >= 4 && threads > 1 && ctx->threads_created && ctx->pool_size > 1)
+    {
+        use_t = threads < ctx->pool_size ? threads : ctx->pool_size;
+        if (use_t > n_tasks) use_t = n_tasks;
+        if (use_t > 256) use_t = 256;
+        ctx->active_threads = use_t;
+        nics_parallel_dispatch(ctx, NICS_JOB_MF_MWB);
+    }
+    else
+    {
+        nics_mf_mwb_worker_entry(ctx, 0);
+    }
+    return p->mwb_err;
 }

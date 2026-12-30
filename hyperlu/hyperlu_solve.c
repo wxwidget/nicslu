@@ -715,11 +715,135 @@ static int ensure_solve_bufs(NicsLUContext *ctx)
     return NICS_OK;
 }
 
+int nics_solve_base(NicsLUContext *ctx, const _double_t *b, _double_t *x)
+{
+    if (ctx->is_complex)
+        return (ctx->mf_valid && ctx->mf_dirty)
+               ? nics_mf_solve_complex(ctx, b, x, 0)
+               : nics_solve_complex(ctx, b, x);
+    if (ctx->mf_valid && ctx->mf_dirty)
+        return ctx->mf_is_ext
+               ? nics_mf_solve_real_ext(ctx, b, x, 0)
+               : nics_mf_solve_real(ctx, b, x, 0);
+    if (ctx->tail_dense_valid && ctx->tail_dense_dirty)
+        return nics_td_solve(ctx, b, x);
+    if (ctx->et_csr_valid && !ctx->mf_dirty && !ctx->tail_dense_dirty && !ctx->sn_dirty &&
+        ctx->threads_created && ctx->pool_size > 1 && (ctx->nnz_l + ctx->nnz_u) >= 250000ULL)
+        return nics_et_solve(ctx, b, x);
+    return nics_solve_real(ctx, b, x);
+}
+
+int nics_solve_base_unit(NicsLUContext *ctx, _uint_t orig_r, _double_t *x, _double_t *unit_rhs)
+{
+    _uint_t n = ctx->n, k;
+    int ret = ensure_solve_bufs(ctx);
+    if (ret != NICS_OK) return ret;
+
+    /* Fast path for flat non-BTF CSR: skip forward L rows [0 .. step_r] */
+    if (!ctx->mf_valid && !ctx->tail_dense_valid && !ctx->btf_active && ctx->use_flat_lu &&
+        ctx->lu_l_ap && ctx->lu_u_ap && ctx->row_inv)
+    {
+        _uint_t step_r = ctx->row_inv[orig_r];
+        const _uint_t * __restrict cp = ctx->col_perm;
+        const _double_t * __restrict rs = ctx->row_scale;
+        const _double_t * __restrict cs = ctx->col_scale;
+        const _double_t * __restrict dr = ctx->dyn_rscale;
+        const _uint_t * __restrict l_ap = ctx->lu_l_ap;
+        const _uint_t * __restrict l_ai = ctx->lu_l_ai;
+        const _double_t * __restrict l_ax = ctx->lu_l_ax;
+        const _uint_t * __restrict u_ap = ctx->lu_u_ap;
+        const _uint_t * __restrict u_ai = ctx->lu_u_ai;
+        const _double_t * __restrict u_ax = ctx->lu_u_ax;
+        const _double_t * __restrict dinv = ctx->diag_inv;
+        const _int_t * __restrict row_to_sn = ctx->row_to_sn;
+        const NicsSupernode *sns = ctx->sn_dirty ? ctx->sns : NULL;
+        double s = (rs ? rs[orig_r] : 1.0) * (dr ? dr[step_r] : 1.0);
+
+        if (!ctx->is_complex)
+        {
+            _double_t * __restrict y = ctx->solve_y;
+            _double_t * __restrict ztmp = ctx->solve_z;
+            memset(y, 0, (size_t)n * sizeof(_double_t));
+            y[step_r] = s;
+            for (k = step_r + 1U; k < n; ++k)
+            {
+                _uint_t p = l_ap[k], pe = l_ap[k + 1];
+                double sum = 0.0;
+                for (; p + 3 < pe; p += 4)
+                {
+                    sum -= l_ax[p]     * y[l_ai[p]]
+                         + l_ax[p + 1] * y[l_ai[p + 1]]
+                         + l_ax[p + 2] * y[l_ai[p + 2]]
+                         + l_ax[p + 3] * y[l_ai[p + 3]];
+                }
+                for (; p < pe; ++p) sum -= l_ax[p] * y[l_ai[p]];
+                y[k] = sum;
+            }
+            solve_u_range_real(0, n, y, ztmp, u_ap, u_ai, u_ax, dinv, row_to_sn, sns);
+            for (k = 0; k < n; ++k)
+            {
+                _uint_t c = cp[k];
+                x[c] = (cs ? cs[c] : 1.0) * y[k];
+            }
+            return NICS_OK;
+        }
+        else
+        {
+            _double_t * __restrict yr = ctx->solve_y;
+            _double_t * __restrict yi = ctx->solve_z;
+            _double_t * __restrict ztmp = ctx->serial_ws.sn_tmp;
+            memset(yr, 0, (size_t)n * sizeof(_double_t));
+            memset(yi, 0, (size_t)n * sizeof(_double_t));
+            yr[step_r] = s;
+            for (k = step_r + 1U; k < n; ++k)
+            {
+                _uint_t p = l_ap[k], pe = l_ap[k + 1];
+                double sr = 0.0, si = 0.0;
+                for (; p < pe; ++p)
+                {
+                    _uint_t c = l_ai[p];
+                    double lr = l_ax[2 * p], li = l_ax[2 * p + 1];
+                    double yc_r = yr[c], yc_i = yi[c];
+                    sr -= (lr * yc_r - li * yc_i);
+                    si -= (lr * yc_i + li * yc_r);
+                }
+                yr[k] = sr;
+                yi[k] = si;
+            }
+            solve_u_range_complex(0, n, yr, yi, ztmp, u_ap, u_ai, u_ax, dinv, row_to_sn, sns);
+            for (k = 0; k < n; ++k)
+            {
+                _uint_t c = cp[k];
+                double sc = cs ? cs[c] : 1.0;
+                x[2 * c]     = sc * yr[k];
+                x[2 * c + 1] = sc * yi[k];
+            }
+            return NICS_OK;
+        }
+    }
+
+    if (!unit_rhs) return NICS_ERR_ARGUMENT;
+    if (ctx->is_complex)
+    {
+        unit_rhs[2 * orig_r]     = 1.0;
+        unit_rhs[2 * orig_r + 1] = 0.0;
+        ret = nics_solve_base(ctx, unit_rhs, x);
+        unit_rhs[2 * orig_r]     = 0.0;
+    }
+    else
+    {
+        unit_rhs[orig_r] = 1.0;
+        ret = nics_solve_base(ctx, unit_rhs, x);
+        unit_rhs[orig_r] = 0.0;
+    }
+    return ret;
+}
+
 int NicsLU_Solve(INicsLU inst, _double_t b[], _double_t x[])
 {
     NicsLUContext *ctx = (NicsLUContext *)inst;
     double t0 = 0.0;
-    int ret;
+    int ret, wb_on;
     _double_t *dst;
 
     if (!ctx) return NICS_ERR_INVALID_HANDLE;
@@ -733,25 +857,18 @@ int NicsLU_Solve(INicsLU inst, _double_t b[], _double_t x[])
 
     if (ctx->cfg[0] != 0.0) t0 = nics_now_sec();
     dst = x ? x : b;
+    wb_on = nics_inc_wb_active(ctx);
 
-    if (ctx->is_complex)
-        ret = (ctx->mf_valid && ctx->mf_dirty)
-              ? nics_mf_solve_complex(ctx, b, dst, 0)
-              : nics_solve_complex(ctx, b, dst);
-    else if (ctx->mf_valid && ctx->mf_dirty)
-        ret = ctx->mf_is_ext
-              ? nics_mf_solve_real_ext(ctx, b, dst, 0)
-              : nics_mf_solve_real(ctx, b, dst, 0);
-    else if (ctx->tail_dense_valid && ctx->tail_dense_dirty)
-        ret = nics_td_solve(ctx, b, dst);
-    else if (ctx->et_csr_valid && !ctx->mf_dirty && !ctx->tail_dense_dirty && !ctx->sn_dirty &&
-             ctx->threads_created && ctx->pool_size > 1 && (ctx->nnz_l + ctx->nnz_u) >= 250000ULL)
-        ret = nics_et_solve(ctx, b, dst);
-    else
-        ret = nics_solve_real(ctx, b, dst);
+    ret = nics_solve_base(ctx, b, dst);
+    if (ret == NICS_OK && wb_on)
+        ret = nics_inc_wb_apply(ctx, dst);
 
     if (ctx->cfg[0] != 0.0 && ret == NICS_OK)
-        ctx->stat[2] = nics_now_sec() - t0;
+    {
+        double dt = nics_now_sec() - t0;
+        ctx->stat[2] = dt;
+        if (!wb_on) nics_inc_record_solve_time(ctx, dt);
+    }
 
     return ret;
 }
@@ -849,10 +966,8 @@ int NicsLU_Refine(INicsLU inst, const _double_t ax[], const _double_t b[], _doub
                 }
             }
             if (rnorm / bnorm <= tol) break;
-            if (ctx->mf_valid && ctx->mf_dirty)
-                nics_mf_solve_complex(ctx, r, dx, 0);
-            else
-                nics_solve_complex(ctx, r, dx);
+            nics_solve_base(ctx, r, dx);
+            if (nics_inc_wb_active(ctx)) nics_inc_wb_apply(ctx, dx);
             for (i = 0; i < n; ++i)
             {
                 x[2 * i]     += dx[2 * i];
@@ -879,15 +994,8 @@ int NicsLU_Refine(INicsLU inst, const _double_t ax[], const _double_t b[], _doub
                 if (fabs(r[i]) > rnorm) rnorm = fabs(r[i]);
             }
             if (rnorm / bnorm <= tol) break;
-            if (ctx->mf_valid && ctx->mf_dirty)
-            {
-                if (ctx->mf_is_ext) nics_mf_solve_real_ext(ctx, r, dx, 0);
-                else nics_mf_solve_real(ctx, r, dx, 0);
-            }
-            else
-            {
-                nics_solve_real(ctx, r, dx);
-            }
+            nics_solve_base(ctx, r, dx);
+            if (nics_inc_wb_active(ctx)) nics_inc_wb_apply(ctx, dx);
             for (i = 0; i < n; ++i)
             {
                 x[i] += dx[i];
@@ -943,6 +1051,7 @@ int NicsLU_ConditionNumber(INicsLU inst, const _double_t ax[], _double_t *cond)
     if (!ax) return NICS_ERR_ARGUMENT;
     if (!ctx->analyzed) return NICS_ERR_NOT_ANALYZED;
     if (!ctx->factorized || !ctx->use_flat_lu) return NICS_ERR_NOT_FACTORIZED;
+    { int rc_wb = nics_inc_materialize_if_wb(ctx); if (rc_wb != NICS_OK) return rc_wb; }
     if (ctx->mf_valid && (ctx->mf_dirty || !ctx->lu_l_ap || !ctx->lu_u_ap)) { if (ctx->is_complex) nics_mf_sync_complex_to_flat(ctx); else if (ctx->mf_is_ext) nics_mf_sync_real_ext_to_flat(ctx); else nics_mf_sync_to_flat_lu(ctx); }
     if (!ctx->lu_l_ap || !ctx->lu_u_ap) return NICS_ERR_OOM;
     if (ctx->sn_dirty) nics_sync_sn_to_flat_u(ctx);
@@ -1055,6 +1164,7 @@ int NicsLU_Determinant(INicsLU inst, _double_t *det_coef, _double_t *det_expn)
 
     if (!ctx || !det_coef || !det_expn) return NICS_ERR_ARGUMENT;
     if (!ctx->factorized || !ctx->use_flat_lu) return NICS_ERR_NOT_FACTORIZED;
+    { int rc_wb = nics_inc_materialize_if_wb(ctx); if (rc_wb != NICS_OK) return rc_wb; }
     if (ctx->mf_valid && (ctx->mf_dirty || !ctx->lu_l_ap || !ctx->lu_u_ap)) { if (ctx->is_complex) nics_mf_sync_complex_to_flat(ctx); else if (ctx->mf_is_ext) nics_mf_sync_real_ext_to_flat(ctx); else nics_mf_sync_to_flat_lu(ctx); }
     if (!ctx->lu_l_ap || !ctx->lu_u_ap) return NICS_ERR_OOM;
     if (ctx->sn_dirty) nics_sync_sn_to_flat_u(ctx);
@@ -1258,6 +1368,7 @@ int NicsLU_GetFactors(
 
     if (!ctx) return NICS_ERR_INVALID_HANDLE;
     if (!ctx->factorized || !ctx->use_flat_lu) return NICS_ERR_NOT_FACTORIZED;
+    { int rc_wb = nics_inc_materialize_if_wb(ctx); if (rc_wb != NICS_OK) return rc_wb; }
     if (ctx->mf_valid && (ctx->mf_dirty || !ctx->lu_l_ap || !ctx->lu_u_ap)) { if (ctx->is_complex) nics_mf_sync_complex_to_flat(ctx); else if (ctx->mf_is_ext) nics_mf_sync_real_ext_to_flat(ctx); else nics_mf_sync_to_flat_lu(ctx); }
     if (!ctx->lu_l_ap || !ctx->lu_u_ap) return NICS_ERR_OOM;
     if (ctx->sn_dirty) nics_sync_sn_to_flat_u(ctx);

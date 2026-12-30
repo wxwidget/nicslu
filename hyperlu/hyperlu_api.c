@@ -171,6 +171,7 @@ static void free_analysis_data(NicsLUContext *ctx)
     free(ctx->par_row_done); ctx->par_row_done = NULL;
 
     nics_free_supernodes(ctx);
+    nics_inc_free(ctx);
     free(ctx->lu_l_ap);     ctx->lu_l_ap = NULL;
     free(ctx->lu_l_ai);     ctx->lu_l_ai = NULL;
     free(ctx->lu_l_ax);     ctx->lu_l_ax = NULL;
@@ -1359,6 +1360,13 @@ FACTOR_DONE:
             double dt = nics_now_sec() - t0;
             ctx->stat[1] = dt;
             if (ctx->first_factor_time == 0.0) ctx->first_factor_time = dt;
+            nics_inc_commit_base(ctx, csr_ax, dt,
+                                 (ctx->mf_valid && !ctx->mf_is_complex && !ctx->mf_is_ext && use_t > 1) ? 1 : 0);
+        }
+        else
+        {
+            nics_inc_commit_base(ctx, csr_ax, 0.0,
+                                 (ctx->mf_valid && !ctx->mf_is_complex && !ctx->mf_is_ext && use_t > 1) ? 1 : 0);
         }
     }
     return ret;
@@ -1369,7 +1377,7 @@ int NicsLU_ReFactorize(INicsLU inst, const _double_t ax[], int threads)
     NicsLUContext *ctx = (NicsLUContext *)inst;
     const _double_t *csr_ax = NULL;
     double t0 = 0.0;
-    int ret, use_t;
+    int ret, use_t, inc_handled = 0;
 
     if (!ctx) return NICS_ERR_INVALID_HANDLE;
     if (!ax) return NICS_ERR_ARGUMENT;
@@ -1381,6 +1389,14 @@ int NicsLU_ReFactorize(INicsLU inst, const _double_t ax[], int threads)
     apply_input_ax(ctx, ax, &csr_ax);
 
     use_t = decide_threads(ctx, threads, 1);
+
+    ret = nics_inc_try_refactor(ctx, csr_ax, use_t, &inc_handled);
+    if (inc_handled)
+    {
+        if (ret == NICS_OK && ctx->cfg[0] != 0.0)
+            ctx->stat[1] = nics_now_sec() - t0;
+        return ret;
+    }
 
     if (ctx->mf_valid &&
         (ctx->is_complex || ctx->mf_is_ext || !ctx->has_static_scale) &&
@@ -1401,10 +1417,12 @@ int NicsLU_ReFactorize(INicsLU inst, const _double_t ax[], int threads)
         }
         if (ret == NICS_OK)
         {
+            double dt = 0.0;
             if (ctx->btf_active && ctx->btf_has_f) nics_btf_update_f_values(ctx, csr_ax);
             ctx->mf_dirty = (ctx->mf_is_ext && nics_mf_real_ext_is_flat(ctx)) ? 0 : 1;
             ctx->sn_dirty = 0;
-            if (ctx->cfg[0] != 0.0) ctx->stat[1] = nics_now_sec() - t0;
+            if (ctx->cfg[0] != 0.0) { dt = nics_now_sec() - t0; ctx->stat[1] = dt; }
+            nics_inc_commit_base(ctx, csr_ax, dt, (!ctx->mf_is_complex && !ctx->mf_is_ext && use_t > 1) ? 1 : 0);
             return NICS_OK;
         }
         ctx->mf_dirty = 0;
@@ -1416,9 +1434,11 @@ int NicsLU_ReFactorize(INicsLU inst, const _double_t ax[], int threads)
         ret = nics_td_factor(ctx, csr_ax, use_t);
         if (ret == NICS_OK)
         {
+            double dt = 0.0;
             if (ctx->btf_active && ctx->btf_has_f) nics_btf_update_f_values(ctx, csr_ax);
             ctx->mf_dirty = 0;
-            if (ctx->cfg[0] != 0.0) ctx->stat[1] = nics_now_sec() - t0;
+            if (ctx->cfg[0] != 0.0) { dt = nics_now_sec() - t0; ctx->stat[1] = dt; }
+            nics_inc_commit_base(ctx, csr_ax, dt, 0);
             return NICS_OK;
         }
         ctx->tail_dense_dirty = 0;
@@ -1430,8 +1450,10 @@ int NicsLU_ReFactorize(INicsLU inst, const _double_t ax[], int threads)
         ret = nics_et_factor(ctx, csr_ax, use_t, 0);
         if (ret == NICS_OK)
         {
+            double dt = 0.0;
             if (ctx->btf_active && ctx->btf_has_f) nics_btf_update_f_values(ctx, csr_ax);
-            if (ctx->cfg[0] != 0.0) ctx->stat[1] = nics_now_sec() - t0;
+            if (ctx->cfg[0] != 0.0) { dt = nics_now_sec() - t0; ctx->stat[1] = dt; }
+            nics_inc_commit_base(ctx, csr_ax, dt, 0);
             return NICS_OK;
         }
         return ret;
@@ -1448,8 +1470,10 @@ int NicsLU_ReFactorize(INicsLU inst, const _double_t ax[], int threads)
             ret = nics_cdt_factor_serial(ctx, csr_ax);
             if (ret == NICS_OK)
             {
+                double dt = 0.0;
                 if (ctx->btf_active && ctx->btf_has_f) nics_btf_update_f_values(ctx, csr_ax);
-                if (ctx->cfg[0] != 0.0) ctx->stat[1] = nics_now_sec() - t0;
+                if (ctx->cfg[0] != 0.0) { dt = nics_now_sec() - t0; ctx->stat[1] = dt; }
+                nics_inc_commit_base(ctx, csr_ax, dt, 0);
                 return NICS_OK;
             }
             return ret;
@@ -1473,10 +1497,15 @@ int NicsLU_ReFactorize(INicsLU inst, const _double_t ax[], int threads)
 
     if (ret == NICS_OK)
     {
+        double dt = 0.0;
         if (ctx->btf_active && ctx->btf_has_f)
             nics_btf_update_f_values(ctx, csr_ax);
         if (ctx->cfg[0] != 0.0)
-            ctx->stat[1] = nics_now_sec() - t0;
+        {
+            dt = nics_now_sec() - t0;
+            ctx->stat[1] = dt;
+        }
+        nics_inc_commit_base(ctx, csr_ax, dt, 0);
     }
     return ret;
 }

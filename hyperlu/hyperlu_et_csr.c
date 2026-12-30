@@ -54,6 +54,13 @@ typedef struct
     _Alignas(64) volatile int     bar_waiters;
     _Alignas(64) volatile int     par_err;
     _Alignas(64) volatile _uint_t par_sing;
+
+    /* Partial dirty-subtree refactor state (Wave 7b) */
+    _uint_t *row_to_sub;      /* length n: bucket id or NICS_EMPTY if spine */
+    uint8_t *dirty_sub_mark;  /* length n_sub */
+    _uint_t *dirty_sub_list;  /* length n_sub */
+    _uint_t  n_dirty_sub;
+    int      partial_mode;
 } NicsETCSR;
 
 typedef struct
@@ -649,6 +656,25 @@ int nics_cdt_factor_serial(NicsLUContext *ctx, const _double_t *ax)
     return NICS_OK;
 }
 
+int nics_cdt_factor_row_list(NicsLUContext *ctx, const _double_t *ax, const _uint_t *rows, _uint_t nrows)
+{
+    _uint_t sr = 0;
+    int rc;
+    if (!ctx || !ax || ctx->cdt_csr_state != 1 || !ctx->cdt_csr) return NICS_ERR_ARGUMENT;
+    if (nrows == 0) return NICS_OK;
+    rc = cdt_factor_row_list(ctx, ax, rows, nrows, &sr);
+    if (rc != NICS_OK)
+    {
+        ctx->stat[18] = (double)sr;
+        return rc;
+    }
+    ctx->sn_dirty = 0;
+    ctx->mf_dirty = 0;
+    ctx->tail_dense_dirty = 0;
+    ctx->det_valid = 0;
+    return NICS_OK;
+}
+
 void nics_et_free(NicsLUContext *ctx)
 {
     NicsETCSR *et = (NicsETCSR *)ctx->et_csr;
@@ -656,6 +682,9 @@ void nics_et_free(NicsLUContext *ctx)
     free(et->sub_off);
     free(et->sub_rows);
     free(et->spine_rows);
+    free(et->row_to_sub);
+    free(et->dirty_sub_mark);
+    free(et->dirty_sub_list);
     free(et);
     ctx->et_csr = NULL;
     ctx->et_csr_valid = 0;
@@ -848,7 +877,11 @@ int nics_et_build(NicsLUContext *ctx)
     et->sub_off = (_uint_t *)malloc(((size_t)n_bkt + 1U) * sizeof(_uint_t));
     et->sub_rows = (_uint_t *)malloc(((size_t)(n - n_spine) ? (size_t)(n - n_spine) : 1U) * sizeof(_uint_t));
     et->spine_rows = (_uint_t *)malloc(((size_t)n_spine ? (size_t)n_spine : 1U) * sizeof(_uint_t));
-    if (!et->sub_off || !et->sub_rows || !et->spine_rows)
+    et->row_to_sub = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
+    et->dirty_sub_mark = (uint8_t *)calloc((size_t)n_bkt, sizeof(uint8_t));
+    et->dirty_sub_list = (_uint_t *)malloc((size_t)n_bkt * sizeof(_uint_t));
+    if (!et->sub_off || !et->sub_rows || !et->spine_rows ||
+        !et->row_to_sub || !et->dirty_sub_mark || !et->dirty_sub_list)
     {
         ctx->et_csr = et; nics_et_free(ctx);
         free(bkt_fl); free(bkt_cnt); free(scnt); free(ssort); free(remap);
@@ -866,8 +899,17 @@ int nics_et_build(NicsLUContext *ctx)
     /* Because we scan k = 0..n-1 in ascending order, every bucket's rows are strictly ascending! */
     for (_uint_t k = 0; k < n; ++k)
     {
-        if (in_spine[k]) et->spine_rows[sp_pos++] = k;
-        else et->sub_rows[bkt_cnt[remap[sub_id[k]]]++] = k;
+        if (in_spine[k])
+        {
+            et->spine_rows[sp_pos++] = k;
+            et->row_to_sub[k] = NICS_EMPTY;
+        }
+        else
+        {
+            _uint_t b = remap[sub_id[k]];
+            et->sub_rows[bkt_cnt[b]++] = k;
+            et->row_to_sub[k] = b;
+        }
     }
 
     free(bkt_fl); free(bkt_cnt); free(scnt); free(ssort); free(remap);
@@ -1011,11 +1053,13 @@ void nics_et_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws)
             ws->w_dirty = 0;
         }
         /* Phase 1: Zero-barrier independent subtree buckets */
+        _uint_t sub_limit = et->partial_mode ? et->n_dirty_sub : et->n_sub;
         for (;;)
         {
             if (__atomic_load_n(&et->par_err, __ATOMIC_RELAXED) != NICS_OK) break;
-            _uint_t b = __atomic_fetch_add(&et->sub_next, 1U, __ATOMIC_RELAXED);
-            if (b >= et->n_sub) break;
+            _uint_t idx = __atomic_fetch_add(&et->sub_next, 1U, __ATOMIC_RELAXED);
+            if (idx >= sub_limit) break;
+            _uint_t b = et->partial_mode ? et->dirty_sub_list[idx] : idx;
             _uint_t s0 = et->sub_off[b], s1 = et->sub_off[b + 1];
             _uint_t sr = 0;
             int rc = et_factor_row_list(ctx, ws, et->ax, et->sub_rows + s0, s1 - s0, et->check_stab, &sr);
@@ -1057,6 +1101,7 @@ int nics_et_factor(NicsLUContext *ctx, const _double_t *ax, int threads, int che
     if (use_t > 256) use_t = 256;
 
     ctx->active_threads = use_t;
+    et->partial_mode = 0;
     et->ax = ax;
     et->n_act = (_uint_t)use_t;
     et->check_stab = check_stab;
@@ -1080,6 +1125,80 @@ int nics_et_factor(NicsLUContext *ctx, const _double_t *ax, int threads, int che
     ctx->tail_dense_dirty = 0;
     ctx->det_valid = 0;
     ctx->stat[17] = 5.0; /* Zero-Barrier ETree-Forest CSR */
+    return NICS_OK;
+}
+
+int nics_et_factor_partial(NicsLUContext *ctx, const _double_t *ax, int threads,
+                           const _uint_t *chg_rows, _uint_t n_chg_rows, int *did_partial)
+{
+    NicsETCSR *et = ctx ? (NicsETCSR *)ctx->et_csr : NULL;
+    _uint_t i, nd = 0, dirty_rows;
+    int use_t, rc;
+
+    if (did_partial) *did_partial = 0;
+    if (!et || !ctx->row_inv || !et->row_to_sub || !et->dirty_sub_mark || !et->dirty_sub_list)
+        return NICS_OK;
+    if (!ctx->threads_created || ctx->pool_size <= 1)
+        return NICS_OK;
+
+    memset(et->dirty_sub_mark, 0, (size_t)et->n_sub * sizeof(uint8_t));
+    for (i = 0; i < n_chg_rows; ++i)
+    {
+        _uint_t st = ctx->row_inv[chg_rows[i]];
+        _uint_t b = et->row_to_sub[st];
+        if (b != NICS_EMPTY) et->dirty_sub_mark[b] = 1;
+    }
+
+    dirty_rows = et->n_spine;
+    for (i = 0; i < et->n_sub; ++i)
+    {
+        if (et->dirty_sub_mark[i])
+        {
+            et->dirty_sub_list[nd++] = i;
+            dirty_rows += et->sub_off[i + 1] - et->sub_off[i];
+        }
+    }
+    if ((double)dirty_rows >= 0.55 * (double)et->n)
+        return NICS_OK;
+
+    use_t = (threads < ctx->pool_size) ? threads : ctx->pool_size;
+    if (use_t > 256) use_t = 256;
+    if (use_t < 1) use_t = 1;
+
+    ctx->active_threads = use_t;
+    et->partial_mode = 1;
+    et->n_dirty_sub = nd;
+    et->ax = ax;
+    et->n_act = (_uint_t)use_t;
+    et->check_stab = 0;
+    et->sub_next = 0;
+    et->bar_cnt = 0;
+    et->bar_gen = 0;
+    et->bar_waiters = 0;
+    et->par_err = NICS_OK;
+    et->par_sing = 0;
+
+    rc = nics_parallel_dispatch(ctx, NICS_JOB_ET_CSR);
+    et->partial_mode = 0;
+    if (rc != NICS_OK)
+    {
+        if (did_partial) *did_partial = 1;
+        return rc;
+    }
+    if (et->par_err != NICS_OK)
+    {
+        ctx->stat[18] = (double)et->par_sing;
+        if (did_partial) *did_partial = 1;
+        return et->par_err;
+    }
+
+    ctx->sn_dirty = 0;
+    ctx->mf_dirty = 0;
+    ctx->tail_dense_dirty = 0;
+    ctx->det_valid = 0;
+    ctx->cond_buf_valid = 0;
+    ctx->stat[15] += 1.0;
+    if (did_partial) *did_partial = 1;
     return NICS_OK;
 }
 

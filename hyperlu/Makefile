@@ -19,6 +19,7 @@ SRCS = hyperlu_util.c \
        hyperlu_parallel.c \
        hyperlu_solve.c \
        hyperlu_vtable.c \
+       hyperlu_inc.c \
        hyperlu_api.c
 
 BUILD   = build

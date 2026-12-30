@@ -183,7 +183,9 @@ typedef enum
     NICS_JOB_FACTOR_COMPLEX_DYN,
     NICS_JOB_TAIL_DENSE,
     NICS_JOB_ET_CSR,
-    NICS_JOB_ET_SOLVE
+    NICS_JOB_ET_SOLVE,
+    NICS_JOB_MF_PARTIAL,
+    NICS_JOB_MF_MWB
 } NicsJobType;
 
 /* Dense supernode block: consecutive steps [start, start + size)
@@ -490,6 +492,9 @@ typedef struct NicsLUContext
     int              cdt_csr_state; /* 0 = unbuilt, 1 = valid, -1 = ineligible/failed */
     _Alignas(64) int par_barrier_waiters;
     int              sym_lu_exact_sym;
+
+    /* Incremental partial-update reuse engine (hyperlu_inc.c) */
+    void            *inc_state;
 } NicsLUContext;
 
 /* Inline helpers */
@@ -712,12 +717,50 @@ void nics_td_sync_to_flat(NicsLUContext *ctx);
 int  nics_et_build(NicsLUContext *ctx);
 void nics_et_free(NicsLUContext *ctx);
 int  nics_et_factor(NicsLUContext *ctx, const _double_t *ax, int threads, int check_stab);
+int  nics_et_factor_partial(NicsLUContext *ctx, const _double_t *ax, int threads,
+                            const _uint_t *chg_rows, _uint_t n_chg_rows, int *did_partial);
 void nics_et_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws);
 int  nics_et_solve(NicsLUContext *ctx, const _double_t *b, _double_t *x);
 void nics_et_solve_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws);
 int  nics_cdt_build(NicsLUContext *ctx);
 void nics_cdt_free(NicsLUContext *ctx);
 int  nics_cdt_factor_serial(NicsLUContext *ctx, const _double_t *ax);
+int  nics_cdt_factor_row_list(NicsLUContext *ctx, const _double_t *ax, const _uint_t *rows, _uint_t nrows);
+
+/* MF real partial subtree / lazy spine-CB recompute & Middle-Woodbury (hyperlu_mf_real.c) */
+int  nics_mf_factor_partial_real(NicsLUContext *ctx, const _double_t *ax, int threads,
+                                 const _uint_t *chg_rows, _uint_t n_chg_rows,
+                                 const _uint_t *chg_cols, _uint_t n_chg_cols,
+                                 int *did_partial);
+void nics_mf_partial_worker_entry(NicsLUContext *ctx, int tid);
+void nics_mf_invalidate_lazy_cb(NicsLUContext *ctx);
+double nics_mf_mwb_path_flops(NicsLUContext *ctx, _uint_t step_k, double *out_total_fl);
+double nics_mf_mwb_vec_dot(const NicsLUContext *ctx,
+                           const _uint_t *sns_a, const double *vals_a, _uint_t n_a,
+                           const _uint_t *sns_b, const double *vals_b, _uint_t n_b);
+double nics_mf_mwb_vec_dot_y(const NicsLUContext *ctx,
+                             const _uint_t *sns, const double *vals, _uint_t n_sn,
+                             const double *y);
+void nics_mf_mwb_vec_axpy_y(const NicsLUContext *ctx,
+                            const _uint_t *sns, const double *vals, _uint_t n_sn,
+                            double alpha, double *y);
+int  nics_mf_mwb_run_batch(NicsLUContext *ctx, int threads,
+                           const _uint_t *steps, const uint8_t *is_ut, int n_tasks,
+                           _uint_t **out_sns, double **out_vals,
+                           _uint_t *out_nsn, _uint_t *out_len);
+void nics_mf_mwb_worker_entry(NicsLUContext *ctx, int tid);
+
+/* Incremental partial-update reuse engine (hyperlu_inc.c) */
+void nics_inc_free(NicsLUContext *ctx);
+void nics_inc_invalidate_pattern(NicsLUContext *ctx);
+void nics_inc_commit_base(NicsLUContext *ctx, const _double_t *csr_ax, double rf_sec, int mf_sub_cbs_valid);
+void nics_inc_record_solve_time(NicsLUContext *ctx, double sol_sec);
+int  nics_inc_wb_active(const NicsLUContext *ctx);
+int  nics_inc_wb_apply(NicsLUContext *ctx, _double_t *x);
+int  nics_inc_mwb_active(const NicsLUContext *ctx);
+void nics_inc_mwb_apply_y(const NicsLUContext *ctx, double *y);
+int  nics_inc_materialize_if_wb(NicsLUContext *ctx);
+int  nics_inc_try_refactor(NicsLUContext *ctx, const _double_t *csr_ax, int use_t, int *handled);
 
 /* Parallel dispatcher (nicslu_parallel.c) */
 int  nics_parallel_dispatch(NicsLUContext *ctx, NicsJobType job);
@@ -726,6 +769,8 @@ void nics_worker_main_entry(NicsThreadWork *ws);
 /* Solve / diagnostics (nicslu_solve.c) */
 int  nics_solve_real(NicsLUContext *ctx, const _double_t *b, _double_t *x);
 int  nics_solve_complex(NicsLUContext *ctx, const _double_t *b, _double_t *x);
+int  nics_solve_base(NicsLUContext *ctx, const _double_t *b, _double_t *x);
+int  nics_solve_base_unit(NicsLUContext *ctx, _uint_t orig_r, _double_t *x, _double_t *unit_rhs);
 int  nics_solve_trans_real(NicsLUContext *ctx, const _double_t *b, _double_t *x);
 int  nics_solve_trans_complex(NicsLUContext *ctx, const _double_t *b, _double_t *x);
 
