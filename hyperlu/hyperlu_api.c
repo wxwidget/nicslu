@@ -1362,6 +1362,58 @@ int NicsLU_Factorize(INicsLU inst, const _double_t ax[], int threads)
                 goto FACTOR_DONE;
             }
         }
+        else if (ctx->is_complex && ctx->mf_is_complex && !ctx->mf32_disabled &&
+                 (!ctx->btf_active || !ctx->btf_has_f) &&
+                 ctx->stat[3] >= 3.0e8 && ctx->stat[4] > 0.0 && (ctx->stat[3] / ctx->stat[4]) >= 180.0)
+        {
+            ctx->par_check_piv_stab = 1;
+            if (use_t > 1)
+                ret = nics_cmf32_factor_parallel(ctx, csr_ax, use_t);
+            else
+            {
+                ctx->active_threads = 1;
+                ret = nics_cmf32_factor_serial(ctx, csr_ax);
+            }
+            ctx->par_check_piv_stab = 0;
+            if (ret == NICS_OK)
+            {
+                ctx->mf32_active = 1;
+                if (!ctx->mf32_verified)
+                {
+                    int saved_fac = ctx->factorized;
+                    ctx->factorized = 1;
+                    if (nics_cmf32_verify_probe(ctx, csr_ax) == NICS_OK)
+                    {
+                        ctx->mf32_verified = 1;
+                        mf32_ok = 1;
+                    }
+                    else
+                    {
+                        ctx->factorized = saved_fac;
+                        ctx->mf32_active = 0;
+                        ctx->mf32_disabled = 1;
+                    }
+                }
+                else
+                {
+                    mf32_ok = 1;
+                }
+            }
+            else
+            {
+                ctx->mf32_active = 0;
+                ctx->mf32_disabled = 1;
+            }
+            if (mf32_ok)
+            {
+                ctx->mf_dirty = 1;
+                ctx->sn_dirty = 0;
+                ctx->stat[15] = saved_stat15;
+                ctx->stat[14] += 1.0;
+                ctx->stat[17] = 3.0;
+                goto FACTOR_DONE;
+            }
+        }
 
         ctx->mf32_active = 0;
         ctx->par_check_piv_stab = 1;
@@ -1582,6 +1634,31 @@ int NicsLU_ReFactorize(INicsLU inst, const _double_t ax[], int threads)
                 ctx->sn_dirty = 0;
                 if (ctx->cfg[0] != 0.0) { dt = nics_now_sec() - t0; ctx->stat[1] = dt; }
                 nics_inc_commit_base(ctx, csr_ax, dt, (use_t > 1) ? 1 : 0);
+                return NICS_OK;
+            }
+            ctx->mf32_active = 0;
+            ctx->mf32_disabled = 1;
+        }
+        else if (ctx->mf32_verified && !ctx->mf32_disabled &&
+                 ctx->is_complex && ctx->mf_is_complex &&
+                 (!ctx->btf_active || !ctx->btf_has_f) &&
+                 ctx->stat[3] >= 3.0e8 && ctx->stat[4] > 0.0 && (ctx->stat[3] / ctx->stat[4]) >= 180.0)
+        {
+            if (use_t > 1)
+                ret = nics_cmf32_factor_parallel(ctx, csr_ax, use_t);
+            else
+            {
+                ctx->active_threads = 1;
+                ret = nics_cmf32_factor_serial(ctx, csr_ax);
+            }
+            if (ret == NICS_OK)
+            {
+                double dt = 0.0;
+                ctx->mf32_active = 1;
+                ctx->mf_dirty = 1;
+                ctx->sn_dirty = 0;
+                if (ctx->cfg[0] != 0.0) { dt = nics_now_sec() - t0; ctx->stat[1] = dt; }
+                nics_inc_commit_base(ctx, csr_ax, dt, 0);
                 return NICS_OK;
             }
             ctx->mf32_active = 0;

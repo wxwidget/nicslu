@@ -56,6 +56,18 @@ static void run_worker_job(NicsThreadWork *ws, NicsJobType job)
         return;
     }
 
+    if (job == NICS_JOB_CMF32)
+    {
+        nics_cmf32_worker_entry(ctx, ws->tid);
+        return;
+    }
+
+    if (job == NICS_JOB_CMF32_SOLVE)
+    {
+        nics_cmf32_solve_worker_entry(ctx, ws->tid);
+        return;
+    }
+
     if (job == NICS_JOB_MF_SOLVE_REAL)
     {
         nics_mf_solve_worker_entry(ctx, ws->tid);

@@ -983,6 +983,58 @@ int nics_inc_wb_apply(NicsLUContext *ctx, _double_t *x)
     return NICS_OK;
 }
 
+void nics_inc_wb_add_ax(const NicsLUContext *ctx, const _double_t *x, _double_t *y, int subtract)
+{
+    const NicsIncState *inc;
+    int i, k;
+
+    if (!ctx || !ctx->inc_state || !x || !y) return;
+    inc = (const NicsIncState *)ctx->inc_state;
+    if (!inc->wb_active || inc->wb_k <= 0) return;
+    k = inc->wb_k;
+
+    if (!ctx->is_complex)
+    {
+        for (i = 0; i < k; ++i)
+        {
+            _uint_t r = inc->wb_rows[i];
+            size_t vs = inc->wb_v_off[i], ve = inc->wb_v_off[i + 1], t;
+            double s = 0.0;
+            for (t = vs; t < ve; ++t)
+                s += inc->wb_v_val[t] * x[inc->wb_v_col[t]];
+            if (subtract) y[r] -= s;
+            else y[r] += s;
+        }
+    }
+    else
+    {
+        for (i = 0; i < k; ++i)
+        {
+            _uint_t r = inc->wb_rows[i];
+            size_t vs = inc->wb_v_off[i], ve = inc->wb_v_off[i + 1], t;
+            double sr = 0.0, si = 0.0;
+            for (t = vs; t < ve; ++t)
+            {
+                _uint_t c = inc->wb_v_col[t];
+                double vr = inc->wb_v_val[2 * t], vi = inc->wb_v_val[2 * t + 1];
+                double xr = x[2 * c], xi = x[2 * c + 1];
+                sr += vr * xr - vi * xi;
+                si += vr * xi + vi * xr;
+            }
+            if (subtract)
+            {
+                y[2 * r]     -= sr;
+                y[2 * r + 1] -= si;
+            }
+            else
+            {
+                y[2 * r]     += sr;
+                y[2 * r + 1] += si;
+            }
+        }
+    }
+}
+
 int nics_inc_materialize_if_wb(NicsLUContext *ctx)
 {
     NicsIncState *inc;

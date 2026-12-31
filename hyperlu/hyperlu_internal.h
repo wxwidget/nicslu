@@ -187,7 +187,9 @@ typedef enum
     NICS_JOB_MF_PARTIAL,
     NICS_JOB_MF_MWB,
     NICS_JOB_MF32_REAL,
-    NICS_JOB_MF32_SOLVE
+    NICS_JOB_MF32_SOLVE,
+    NICS_JOB_CMF32,
+    NICS_JOB_CMF32_SOLVE
 } NicsJobType;
 
 /* Dense supernode block: consecutive steps [start, start + size)
@@ -769,6 +771,17 @@ int  nics_mf32_verify_probe(NicsLUContext *ctx, const double *csr_ax);
 int  nics_mf32_materialize_fp64(NicsLUContext *ctx);
 double nics_mf32_mwb_entry_scale(const NicsLUContext *ctx, _uint_t step_r, _uint_t step_c);
 
+/* Mixed-precision FP32 split-complex MF + FP64 complex IR / GMRES(6)-IR (hyperlu_mf_complex.c) */
+int  nics_cmf32_factor_serial(NicsLUContext *ctx, const _double_t *ax);
+int  nics_cmf32_factor_parallel(NicsLUContext *ctx, const _double_t *ax, int threads);
+void nics_cmf32_worker_entry(NicsLUContext *ctx, int tid);
+void nics_cmf32_solve_worker_entry(NicsLUContext *ctx, int tid);
+int  nics_cmf32_solve_raw(NicsLUContext *ctx, const _double_t *b, _double_t *x, int trans);
+int  nics_cmf32_solve_and_refine(NicsLUContext *ctx, const _double_t *ax64, const _double_t *b,
+                                 _double_t *x, int allow_fb, int max_st);
+int  nics_cmf32_verify_probe(NicsLUContext *ctx, const _double_t *csr_ax);
+int  nics_cmf32_materialize_fp64(NicsLUContext *ctx);
+
 /* Incremental partial-update reuse engine (hyperlu_inc.c) */
 void nics_inc_free(NicsLUContext *ctx);
 void nics_inc_invalidate_pattern(NicsLUContext *ctx);
@@ -779,6 +792,7 @@ void nics_inc_mwb_sub_ax(const NicsLUContext *ctx, const double *x, double *r);
 void nics_inc_mwb_add_ax(const NicsLUContext *ctx, const double *x, double *y);
 int  nics_inc_wb_active(const NicsLUContext *ctx);
 int  nics_inc_wb_apply(NicsLUContext *ctx, _double_t *x);
+void nics_inc_wb_add_ax(const NicsLUContext *ctx, const _double_t *x, _double_t *y, int subtract);
 int  nics_inc_mwb_active(const NicsLUContext *ctx);
 void nics_inc_mwb_apply_y(const NicsLUContext *ctx, double *y);
 int  nics_inc_materialize_if_wb(NicsLUContext *ctx);
