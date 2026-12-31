@@ -185,7 +185,9 @@ typedef enum
     NICS_JOB_ET_CSR,
     NICS_JOB_ET_SOLVE,
     NICS_JOB_MF_PARTIAL,
-    NICS_JOB_MF_MWB
+    NICS_JOB_MF_MWB,
+    NICS_JOB_MF32_REAL,
+    NICS_JOB_MF32_SOLVE
 } NicsJobType;
 
 /* Dense supernode block: consecutive steps [start, start + size)
@@ -495,6 +497,11 @@ typedef struct NicsLUContext
 
     /* Incremental partial-update reuse engine (hyperlu_inc.c) */
     void            *inc_state;
+
+    /* Mixed-precision FP32 MF + FP64 IR state (Wave 8A) */
+    int              mf32_active;
+    int              mf32_disabled;
+    int              mf32_verified;
 } NicsLUContext;
 
 /* Inline helpers */
@@ -750,11 +757,26 @@ int  nics_mf_mwb_run_batch(NicsLUContext *ctx, int threads,
                            _uint_t *out_nsn, _uint_t *out_len);
 void nics_mf_mwb_worker_entry(NicsLUContext *ctx, int tid);
 
+/* Mixed-precision FP32 MF + FP64 IR / GMRES(6)-IR (hyperlu_mf_real.c) */
+int  nics_mf32_factor_serial(NicsLUContext *ctx, const _double_t *ax);
+int  nics_mf32_factor_parallel(NicsLUContext *ctx, const _double_t *ax, int threads);
+void nics_mf32_worker_entry(NicsLUContext *ctx, int tid);
+void nics_mf32_solve_worker_entry(NicsLUContext *ctx, int tid);
+int  nics_mf32_solve_raw(NicsLUContext *ctx, const double *b, double *x, int trans);
+int  nics_mf32_solve_and_refine(NicsLUContext *ctx, const double *ax64, const double *b, double *x,
+                                int allow_fallback, int max_steps_override);
+int  nics_mf32_verify_probe(NicsLUContext *ctx, const double *csr_ax);
+int  nics_mf32_materialize_fp64(NicsLUContext *ctx);
+double nics_mf32_mwb_entry_scale(const NicsLUContext *ctx, _uint_t step_r, _uint_t step_c);
+
 /* Incremental partial-update reuse engine (hyperlu_inc.c) */
 void nics_inc_free(NicsLUContext *ctx);
 void nics_inc_invalidate_pattern(NicsLUContext *ctx);
 void nics_inc_commit_base(NicsLUContext *ctx, const _double_t *csr_ax, double rf_sec, int mf_sub_cbs_valid);
 void nics_inc_record_solve_time(NicsLUContext *ctx, double sol_sec);
+const _double_t *nics_inc_get_base_ax(const NicsLUContext *ctx);
+void nics_inc_mwb_sub_ax(const NicsLUContext *ctx, const double *x, double *r);
+void nics_inc_mwb_add_ax(const NicsLUContext *ctx, const double *x, double *y);
 int  nics_inc_wb_active(const NicsLUContext *ctx);
 int  nics_inc_wb_apply(NicsLUContext *ctx, _double_t *x);
 int  nics_inc_mwb_active(const NicsLUContext *ctx);

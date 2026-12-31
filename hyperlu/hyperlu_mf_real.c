@@ -52,6 +52,11 @@ typedef struct NicsMFSN
     double *L;          /* m  * bs_ld row-major */
     double *spine_cb;   /* allocated ONLY for spine nodes (cb_ld = m_ld) */
     double *lazy_cb;    /* persistent per-spine CB buffer allocated lazily on partial refactor */
+    float  *D32;        /* lazy FP32 mixed-precision factors (Wave 8A) */
+    float  *U32;
+    float  *L32;
+    float  *spine_cb32;
+    float  *lazy_cb32;
     size_t  spine_cb_off;
     int     is_spine;
     int     subtree_id; /* >= 0 if inside a coarse leaf subtree */
@@ -141,6 +146,36 @@ typedef struct NicsMFPlan
     _uint_t     *mwb_out_len;
     _Alignas(64) volatile int mwb_next_task;
     _Alignas(64) volatile int mwb_err;
+
+    /* Lazy Mixed-Precision FP32 MF + FP64 IR/GMRES(6) state (Wave 8A) */
+    float       *lu_pool32;
+    float       *spine_pool32;
+    float       *lazy_spine_pool32;
+    size_t       lazy_spine_pool32_sz;
+    float       *diag_inv32;
+    size_t       max_front32_d;
+    float       *cb_stacks32[256];
+    size_t       cb_caps32[256];
+    float       *front_bufs32[256];
+    size_t       front_caps32[256];
+    float       *solve_y32;
+    float       *solve_acc32[256];
+    int          alloc_threads32;
+    int          sub_cbs32_valid;
+    int          lazy_cb32_valid;
+    float       *shared_M32;
+    double      *ir_r;
+    double      *ir_dx;
+    double      *ir_b_save;
+    double      *ir_gmres_v; /* lazy: 7 * n */
+    double      *ir_gmres_z; /* lazy: 6 * n */
+    double      *ir_gmres_w; /* lazy: n */
+    _uint_t      ir_cap_n;
+    _uint_t      ir_gmres_cap_n;
+    double       mf32_bscale;
+    double      *mf32_dscale_r;
+    double      *mf32_dscale_c;
+    int          mf32_has_dscale;
 } NicsMFPlan;
 
 /* ============================================================================
@@ -675,6 +710,9 @@ void nics_mf_free(NicsLUContext *ctx)
         free(p->solve_acc[i]);
         free(p->mwb_ws[i]);
         free(p->mwb_path[i]);
+        free(p->cb_stacks32[i]);
+        free(p->front_bufs32[i]);
+        free(p->solve_acc32[i]);
     }
     free(p->r2s);
     free(p->sns);
@@ -695,6 +733,19 @@ void nics_mf_free(NicsLUContext *ctx)
     free(p->lazy_spine_pool);
     free(p->dirty_sn);
     free(p->dirty_subs);
+    free(p->lu_pool32);
+    free(p->spine_pool32);
+    free(p->lazy_spine_pool32);
+    free(p->diag_inv32);
+    free(p->solve_y32);
+    free(p->ir_r);
+    free(p->ir_dx);
+    free(p->ir_b_save);
+    free(p->ir_gmres_v);
+    free(p->ir_gmres_z);
+    free(p->ir_gmres_w);
+    free(p->mf32_dscale_r);
+    free(p->mf32_dscale_c);
     free(p);
     ctx->mf_plan = NULL;
     ctx->mf_valid = 0;
@@ -707,6 +758,8 @@ void nics_mf_invalidate_lazy_cb(NicsLUContext *ctx)
     p = (NicsMFPlan *)ctx->mf_plan;
     p->lazy_cb_valid = 0;
     p->sub_cbs_valid = 0;
+    p->lazy_cb32_valid = 0;
+    p->sub_cbs32_valid = 0;
 }
 
 static void mf_mark_spine(NicsMFPlan *p, _uint_t s)
@@ -1547,6 +1600,9 @@ int nics_mf_factor_serial(NicsLUContext *ctx, const _double_t *ax)
 
     p->sub_cbs_valid = 0;
     p->lazy_cb_valid = 0;
+    p->sub_cbs32_valid = 0;
+    p->lazy_cb32_valid = 0;
+    ctx->total_factor_flops = (p->total_flops > 0.0) ? p->total_flops : ctx->stat[3];
     ctx->det_valid = 0;
     ctx->stat[15] += 1.0;
     return NICS_OK;
@@ -2159,16 +2215,31 @@ int nics_mf_factor_parallel(NicsLUContext *ctx, const _double_t *ax, int threads
     {
         p->sub_cbs_valid = 0;
         p->lazy_cb_valid = 0;
+        p->sub_cbs32_valid = 0;
+        p->lazy_cb32_valid = 0;
         ctx->stat[18] = (double)p->par_sing_row;
         return p->par_error;
     }
 
     p->sub_cbs_valid = 1;
     p->lazy_cb_valid = 0;
+    p->sub_cbs32_valid = 0;
+    p->lazy_cb32_valid = 0;
+    ctx->total_factor_flops = (p->total_flops > 0.0) ? p->total_flops : ctx->stat[3];
     ctx->det_valid = 0;
     ctx->stat[15] += 1.0;
     return NICS_OK;
 }
+
+static int mf32_factor_partial_real(
+    NicsLUContext *ctx,
+    const _double_t *ax,
+    int threads,
+    const _uint_t *chg_rows,
+    _uint_t n_chg_rows,
+    const _uint_t *chg_cols,
+    _uint_t n_chg_cols,
+    int *did_partial);
 
 int nics_mf_factor_partial_real(
     NicsLUContext *ctx,
@@ -2191,6 +2262,8 @@ int nics_mf_factor_partial_real(
     if (did_partial) *did_partial = 0;
     if (!p || ctx->mf_is_complex || ctx->mf_is_ext || p->n_subtrees == 0 || p->nsn == 0)
         return NICS_OK;
+    if (ctx->mf32_active && p->lu_pool32)
+        return mf32_factor_partial_real(ctx, ax, threads, chg_rows, n_chg_rows, chg_cols, n_chg_cols, did_partial);
     if (!ctx->row_inv || !ctx->col_to_step)
         return NICS_OK;
 
@@ -3261,29 +3334,61 @@ void nics_mf_sync_to_flat_lu(NicsLUContext *ctx)
         if (!l_cur) return;
         memcpy(l_cur, ctx->lu_l_ap, (size_t)n * sizeof(_uint_t));
 
-        for (s = 0; s < p->nsn; ++s)
+        if (ctx->mf32_active && p->lu_pool32)
         {
-            const NicsMFSN *sn = &p->sns[s];
-            _uint_t bs = sn->bs, m = sn->m, bld = sn->bs_ld, uld = sn->m_ld, s0 = sn->s0;
-            _uint_t r, c, q;
-            for (r = 0; r < bs; ++r)
+            for (s = 0; s < n; ++s) ctx->diag_inv[s] = (double)p->diag_inv32[s];
+            for (s = 0; s < p->nsn; ++s)
             {
-                _uint_t row = s0 + r;
-                _uint_t us = ctx->lu_u_ap[row];
-                const double *dr = sn->D + (size_t)r * bld;
-                for (c = 0; c < r; ++c)
-                    ctx->lu_l_ax[l_cur[row]++] = dr[c];
-                for (c = r; c < bs; ++c)
-                    ctx->lu_u_ax[us + (c - r)] = dr[c];
+                const NicsMFSN *sn = &p->sns[s];
+                _uint_t bs = sn->bs, m = sn->m, bld = sn->bs_ld, uld = sn->m_ld, s0 = sn->s0;
+                _uint_t r, c, q;
+                for (r = 0; r < bs; ++r)
+                {
+                    _uint_t row = s0 + r;
+                    _uint_t us = ctx->lu_u_ap[row];
+                    const float *dr = sn->D32 + (size_t)r * bld;
+                    for (c = 0; c < r; ++c)
+                        ctx->lu_l_ax[l_cur[row]++] = (double)dr[c];
+                    for (c = r; c < bs; ++c)
+                        ctx->lu_u_ax[us + (c - r)] = (double)dr[c];
+                    for (q = 0; q < m; ++q)
+                        ctx->lu_u_ax[us + (bs - r) + q] = (double)sn->U32[(size_t)r * uld + q];
+                }
                 for (q = 0; q < m; ++q)
-                    ctx->lu_u_ax[us + (bs - r) + q] = sn->U[(size_t)r * uld + q];
+                {
+                    _uint_t row = sn->cols[q];
+                    const float *lr = sn->L32 + (size_t)q * bld;
+                    for (c = 0; c < bs; ++c)
+                        ctx->lu_l_ax[l_cur[row]++] = (double)lr[c];
+                }
             }
-            for (q = 0; q < m; ++q)
+        }
+        else
+        {
+            for (s = 0; s < p->nsn; ++s)
             {
-                _uint_t row = sn->cols[q];
-                const double *lr = sn->L + (size_t)q * bld;
-                for (c = 0; c < bs; ++c)
-                    ctx->lu_l_ax[l_cur[row]++] = lr[c];
+                const NicsMFSN *sn = &p->sns[s];
+                _uint_t bs = sn->bs, m = sn->m, bld = sn->bs_ld, uld = sn->m_ld, s0 = sn->s0;
+                _uint_t r, c, q;
+                for (r = 0; r < bs; ++r)
+                {
+                    _uint_t row = s0 + r;
+                    _uint_t us = ctx->lu_u_ap[row];
+                    const double *dr = sn->D + (size_t)r * bld;
+                    for (c = 0; c < r; ++c)
+                        ctx->lu_l_ax[l_cur[row]++] = dr[c];
+                    for (c = r; c < bs; ++c)
+                        ctx->lu_u_ax[us + (c - r)] = dr[c];
+                    for (q = 0; q < m; ++q)
+                        ctx->lu_u_ax[us + (bs - r) + q] = sn->U[(size_t)r * uld + q];
+                }
+                for (q = 0; q < m; ++q)
+                {
+                    _uint_t row = sn->cols[q];
+                    const double *lr = sn->L + (size_t)q * bld;
+                    for (c = 0; c < bs; ++c)
+                        ctx->lu_l_ax[l_cur[row]++] = lr[c];
+                }
             }
         }
         free(l_cur);
@@ -3375,90 +3480,174 @@ static int mf_mwb_solve_one(
 
     if (!is_ut)
     {
-        for (pi = 0; pi < plen; ++pi)
+        if (ctx->mf32_active && p->lu_pool32)
         {
-            const NicsMFSN *sn = &p->sns[path[pi]];
-            _uint_t s0 = sn->s0, bs = sn->bs, m = sn->m, bld = sn->bs_ld;
-            _uint_t r0 = (pi == 0) ? (step_k - s0) : 0U;
-            _uint_t r, c, i;
-            if (bs == 1U)
+            for (pi = 0; pi < plen; ++pi)
             {
-                double ys = ws[s0];
-                const _uint_t *cols = sn->cols;
-                const double *L = sn->L;
-                for (i = 0; i < m; ++i)
-                    ws[cols[i]] -= L[(size_t)i * bld] * ys;
-            }
-            else
-            {
-                const double *D = sn->D;
-                for (r = (pi == 0) ? (r0 + 1U) : 1U; r < bs; ++r)
+                const NicsMFSN *sn = &p->sns[path[pi]];
+                _uint_t s0 = sn->s0, bs = sn->bs, m = sn->m, bld = sn->bs_ld;
+                _uint_t r0 = (pi == 0) ? (step_k - s0) : 0U;
+                _uint_t r, c, i;
+                if (bs == 1U)
                 {
-                    const double *dr = D + (size_t)r * bld;
-                    _uint_t len = r - r0;
-                    if (len >= 16U)
+                    double ys = ws[s0];
+                    const _uint_t *cols = sn->cols;
+                    const float *L = sn->L32;
+                    for (i = 0; i < m; ++i)
+                        ws[cols[i]] -= (double)L[(size_t)i * bld] * ys;
+                }
+                else
+                {
+                    const float *D = sn->D32;
+                    for (r = (pi == 0) ? (r0 + 1U) : 1U; r < bs; ++r)
                     {
-                        ws[s0 + r] -= mf_dot_pd(dr + r0, ws + s0 + r0, len);
-                    }
-                    else
-                    {
+                        const float *dr = D + (size_t)r * bld;
                         double v = ws[s0 + r];
-                        for (c = r0; c < r; ++c) v -= dr[c] * ws[s0 + c];
+                        for (c = r0; c < r; ++c) v -= (double)dr[c] * ws[s0 + c];
                         ws[s0 + r] = v;
                     }
-                }
-                if (m > 0)
-                {
-                    const double *L = sn->L;
-                    const _uint_t *cols = sn->cols;
-                    if (r0 == 0U)
+                    if (m > 0)
                     {
-                        mf_l21_4row(L, bld, ws + s0, bs, 0, m, cols, ws, NULL, NULL);
-                    }
-                    else
-                    {
-                        _uint_t len = bs - r0;
+                        const float *L = sn->L32;
+                        const _uint_t *cols = sn->cols;
                         for (i = 0; i < m; ++i)
-                            ws[cols[i]] -= mf_dot_pd(L + (size_t)i * bld + r0, ws + s0 + r0, len);
+                        {
+                            const float *lr = L + (size_t)i * bld;
+                            double sum = 0.0;
+                            for (c = r0; c < bs; ++c) sum += (double)lr[c] * ws[s0 + c];
+                            ws[cols[i]] -= sum;
+                        }
                     }
                 }
+                sns_arr[pi] = path[pi];
+                memcpy(vals_arr + off, ws + s0, (size_t)bs * sizeof(double));
+                off += bs;
             }
-            sns_arr[pi] = path[pi];
-            memcpy(vals_arr + off, ws + s0, (size_t)bs * sizeof(double));
-            off += bs;
+        }
+        else
+        {
+            for (pi = 0; pi < plen; ++pi)
+            {
+                const NicsMFSN *sn = &p->sns[path[pi]];
+                _uint_t s0 = sn->s0, bs = sn->bs, m = sn->m, bld = sn->bs_ld;
+                _uint_t r0 = (pi == 0) ? (step_k - s0) : 0U;
+                _uint_t r, c, i;
+                if (bs == 1U)
+                {
+                    double ys = ws[s0];
+                    const _uint_t *cols = sn->cols;
+                    const double *L = sn->L;
+                    for (i = 0; i < m; ++i)
+                        ws[cols[i]] -= L[(size_t)i * bld] * ys;
+                }
+                else
+                {
+                    const double *D = sn->D;
+                    for (r = (pi == 0) ? (r0 + 1U) : 1U; r < bs; ++r)
+                    {
+                        const double *dr = D + (size_t)r * bld;
+                        _uint_t len = r - r0;
+                        if (len >= 16U)
+                        {
+                            ws[s0 + r] -= mf_dot_pd(dr + r0, ws + s0 + r0, len);
+                        }
+                        else
+                        {
+                            double v = ws[s0 + r];
+                            for (c = r0; c < r; ++c) v -= dr[c] * ws[s0 + c];
+                            ws[s0 + r] = v;
+                        }
+                    }
+                    if (m > 0)
+                    {
+                        const double *L = sn->L;
+                        const _uint_t *cols = sn->cols;
+                        if (r0 == 0U)
+                        {
+                            mf_l21_4row(L, bld, ws + s0, bs, 0, m, cols, ws, NULL, NULL);
+                        }
+                        else
+                        {
+                            _uint_t len = bs - r0;
+                            for (i = 0; i < m; ++i)
+                                ws[cols[i]] -= mf_dot_pd(L + (size_t)i * bld + r0, ws + s0 + r0, len);
+                        }
+                    }
+                }
+                sns_arr[pi] = path[pi];
+                memcpy(vals_arr + off, ws + s0, (size_t)bs * sizeof(double));
+                off += bs;
+            }
         }
     }
     else
     {
-        for (pi = 0; pi < plen; ++pi)
+        if (ctx->mf32_active && p->lu_pool32)
         {
-            const NicsMFSN *sn = &p->sns[path[pi]];
-            _uint_t s0 = sn->s0, bs = sn->bs, m = sn->m, bld = sn->bs_ld, uld = sn->m_ld;
-            _uint_t r0 = (pi == 0) ? (step_k - s0) : 0U;
-            _uint_t r, c, i;
-            const double *D = sn->D;
-            const double *U = sn->U;
-            const _uint_t *cols = sn->cols;
-            for (r = r0; r < bs; ++r)
+            const float *dinv32 = p->diag_inv32;
+            for (pi = 0; pi < plen; ++pi)
             {
-                double yr = ws[s0 + r] * diag_inv[s0 + r];
-                ws[s0 + r] = yr;
-                if (yr != 0.0)
+                const NicsMFSN *sn = &p->sns[path[pi]];
+                _uint_t s0 = sn->s0, bs = sn->bs, m = sn->m, bld = sn->bs_ld, uld = sn->m_ld;
+                _uint_t r0 = (pi == 0) ? (step_k - s0) : 0U;
+                _uint_t r, c, i;
+                const float *D = sn->D32;
+                const float *U = sn->U32;
+                const _uint_t *cols = sn->cols;
+                for (r = r0; r < bs; ++r)
                 {
-                    const double *dr = D + (size_t)r * bld;
-                    for (c = r + 1U; c < bs; ++c)
-                        ws[s0 + c] -= dr[c] * yr;
-                    if (m > 0)
+                    double yr = ws[s0 + r] * (double)dinv32[s0 + r];
+                    ws[s0 + r] = yr;
+                    if (yr != 0.0)
                     {
-                        const double *ur = U + (size_t)r * uld;
-                        for (i = 0; i < m; ++i)
-                            ws[cols[i]] -= ur[i] * yr;
+                        const float *dr = D + (size_t)r * bld;
+                        for (c = r + 1U; c < bs; ++c)
+                            ws[s0 + c] -= (double)dr[c] * yr;
+                        if (m > 0)
+                        {
+                            const float *ur = U + (size_t)r * uld;
+                            for (i = 0; i < m; ++i)
+                                ws[cols[i]] -= (double)ur[i] * yr;
+                        }
                     }
                 }
+                sns_arr[pi] = path[pi];
+                memcpy(vals_arr + off, ws + s0, (size_t)bs * sizeof(double));
+                off += bs;
             }
-            sns_arr[pi] = path[pi];
-            memcpy(vals_arr + off, ws + s0, (size_t)bs * sizeof(double));
-            off += bs;
+        }
+        else
+        {
+            for (pi = 0; pi < plen; ++pi)
+            {
+                const NicsMFSN *sn = &p->sns[path[pi]];
+                _uint_t s0 = sn->s0, bs = sn->bs, m = sn->m, bld = sn->bs_ld, uld = sn->m_ld;
+                _uint_t r0 = (pi == 0) ? (step_k - s0) : 0U;
+                _uint_t r, c, i;
+                const double *D = sn->D;
+                const double *U = sn->U;
+                const _uint_t *cols = sn->cols;
+                for (r = r0; r < bs; ++r)
+                {
+                    double yr = ws[s0 + r] * diag_inv[s0 + r];
+                    ws[s0 + r] = yr;
+                    if (yr != 0.0)
+                    {
+                        const double *dr = D + (size_t)r * bld;
+                        for (c = r + 1U; c < bs; ++c)
+                            ws[s0 + c] -= dr[c] * yr;
+                        if (m > 0)
+                        {
+                            const double *ur = U + (size_t)r * uld;
+                            for (i = 0; i < m; ++i)
+                                ws[cols[i]] -= ur[i] * yr;
+                        }
+                    }
+                }
+                sns_arr[pi] = path[pi];
+                memcpy(vals_arr + off, ws + s0, (size_t)bs * sizeof(double));
+                off += bs;
+            }
         }
     }
 
@@ -3624,4 +3813,2775 @@ int nics_mf_mwb_run_batch(
         nics_mf_mwb_worker_entry(ctx, 0);
     }
     return p->mwb_err;
+}
+
+/* ============================================================================
+ * Wave 8A: Mixed-Precision FP32 AVX-512F (6x48 ZMM) Multifrontal LU
+ *   - 2x FLOP/s and 2x memory bandwidth vs FP64 (16 floats / ZMM)
+ *   - Strict pivot stability guard (1e-5f * rmax) & input range guard
+ *   - Automatic FP64 IR / Right-Preconditioned GMRES(6)-IR & FP64 fallback
+ * ============================================================================ */
+
+static inline unsigned int mf32_enter_ftz_daz(void)
+{
+#if defined(__SSE__) || defined(__x86_64__)
+    unsigned int old_csr = _mm_getcsr();
+    _mm_setcsr(old_csr | 0x8040U); /* FTZ (bit 15) + DAZ (bit 6) */
+    return old_csr;
+#else
+    return 0U;
+#endif
+}
+
+static inline void mf32_leave_ftz_daz(unsigned int old_csr)
+{
+#if defined(__SSE__) || defined(__x86_64__)
+    _mm_setcsr(old_csr);
+#else
+    (void)old_csr;
+#endif
+}
+
+#if defined(NICS_MF_CAN_AVX512)
+__attribute__((target("avx512f,fma")))
+static inline void mf_sgemm_6x48_zmm(
+    float * __restrict C, size_t ldc,
+    const float * __restrict A, size_t lda,
+    const float * __restrict B, size_t ldb,
+    _uint_t klen)
+{
+    float *c0 = C, *c1 = c0 + ldc, *c2 = c1 + ldc;
+    float *c3 = c2 + ldc, *c4 = c3 + ldc, *c5 = c4 + ldc;
+    __m512 t00 = _mm512_loadu_ps(c0), t01 = _mm512_loadu_ps(c0 + 16), t02 = _mm512_loadu_ps(c0 + 32);
+    __m512 t10 = _mm512_loadu_ps(c1), t11 = _mm512_loadu_ps(c1 + 16), t12 = _mm512_loadu_ps(c1 + 32);
+    __m512 t20 = _mm512_loadu_ps(c2), t21 = _mm512_loadu_ps(c2 + 16), t22 = _mm512_loadu_ps(c2 + 32);
+    __m512 t30 = _mm512_loadu_ps(c3), t31 = _mm512_loadu_ps(c3 + 16), t32 = _mm512_loadu_ps(c3 + 32);
+    __m512 t40 = _mm512_loadu_ps(c4), t41 = _mm512_loadu_ps(c4 + 16), t42 = _mm512_loadu_ps(c4 + 32);
+    __m512 t50 = _mm512_loadu_ps(c5), t51 = _mm512_loadu_ps(c5 + 16), t52 = _mm512_loadu_ps(c5 + 32);
+    const float *a0 = A, *a1 = a0 + lda, *a2 = a1 + lda;
+    const float *a3 = a2 + lda, *a4 = a3 + lda, *a5 = a4 + lda;
+    _uint_t k;
+    for (k = 0; k < klen; ++k)
+    {
+        const float *bk = B + (size_t)k * ldb;
+        __m512 b0 = _mm512_loadu_ps(bk);
+        __m512 b1 = _mm512_loadu_ps(bk + 16);
+        __m512 b2 = _mm512_loadu_ps(bk + 32);
+        __m512 av;
+        av = _mm512_set1_ps(a0[k]); t00 = _mm512_fnmadd_ps(av, b0, t00); t01 = _mm512_fnmadd_ps(av, b1, t01); t02 = _mm512_fnmadd_ps(av, b2, t02);
+        av = _mm512_set1_ps(a1[k]); t10 = _mm512_fnmadd_ps(av, b0, t10); t11 = _mm512_fnmadd_ps(av, b1, t11); t12 = _mm512_fnmadd_ps(av, b2, t12);
+        av = _mm512_set1_ps(a2[k]); t20 = _mm512_fnmadd_ps(av, b0, t20); t21 = _mm512_fnmadd_ps(av, b1, t21); t22 = _mm512_fnmadd_ps(av, b2, t22);
+        av = _mm512_set1_ps(a3[k]); t30 = _mm512_fnmadd_ps(av, b0, t30); t31 = _mm512_fnmadd_ps(av, b1, t31); t32 = _mm512_fnmadd_ps(av, b2, t32);
+        av = _mm512_set1_ps(a4[k]); t40 = _mm512_fnmadd_ps(av, b0, t40); t41 = _mm512_fnmadd_ps(av, b1, t41); t42 = _mm512_fnmadd_ps(av, b2, t42);
+        av = _mm512_set1_ps(a5[k]); t50 = _mm512_fnmadd_ps(av, b0, t50); t51 = _mm512_fnmadd_ps(av, b1, t51); t52 = _mm512_fnmadd_ps(av, b2, t52);
+    }
+    _mm512_storeu_ps(c0, t00); _mm512_storeu_ps(c0 + 16, t01); _mm512_storeu_ps(c0 + 32, t02);
+    _mm512_storeu_ps(c1, t10); _mm512_storeu_ps(c1 + 16, t11); _mm512_storeu_ps(c1 + 32, t12);
+    _mm512_storeu_ps(c2, t20); _mm512_storeu_ps(c2 + 16, t21); _mm512_storeu_ps(c2 + 32, t22);
+    _mm512_storeu_ps(c3, t30); _mm512_storeu_ps(c3 + 16, t31); _mm512_storeu_ps(c3 + 32, t32);
+    _mm512_storeu_ps(c4, t40); _mm512_storeu_ps(c4 + 16, t41); _mm512_storeu_ps(c4 + 32, t42);
+    _mm512_storeu_ps(c5, t50); _mm512_storeu_ps(c5 + 16, t51); _mm512_storeu_ps(c5 + 32, t52);
+}
+
+__attribute__((target("avx512f,fma")))
+static inline void mf_sgemm_6x32_zmm(
+    float * __restrict C, size_t ldc,
+    const float * __restrict A, size_t lda,
+    const float * __restrict B, size_t ldb,
+    _uint_t klen)
+{
+    float *c0 = C, *c1 = c0 + ldc, *c2 = c1 + ldc;
+    float *c3 = c2 + ldc, *c4 = c3 + ldc, *c5 = c4 + ldc;
+    __m512 t00 = _mm512_loadu_ps(c0), t01 = _mm512_loadu_ps(c0 + 16);
+    __m512 t10 = _mm512_loadu_ps(c1), t11 = _mm512_loadu_ps(c1 + 16);
+    __m512 t20 = _mm512_loadu_ps(c2), t21 = _mm512_loadu_ps(c2 + 16);
+    __m512 t30 = _mm512_loadu_ps(c3), t31 = _mm512_loadu_ps(c3 + 16);
+    __m512 t40 = _mm512_loadu_ps(c4), t41 = _mm512_loadu_ps(c4 + 16);
+    __m512 t50 = _mm512_loadu_ps(c5), t51 = _mm512_loadu_ps(c5 + 16);
+    const float *a0 = A, *a1 = a0 + lda, *a2 = a1 + lda;
+    const float *a3 = a2 + lda, *a4 = a3 + lda, *a5 = a4 + lda;
+    _uint_t k;
+    for (k = 0; k < klen; ++k)
+    {
+        const float *bk = B + (size_t)k * ldb;
+        __m512 b0 = _mm512_loadu_ps(bk);
+        __m512 b1 = _mm512_loadu_ps(bk + 16);
+        __m512 av;
+        av = _mm512_set1_ps(a0[k]); t00 = _mm512_fnmadd_ps(av, b0, t00); t01 = _mm512_fnmadd_ps(av, b1, t01);
+        av = _mm512_set1_ps(a1[k]); t10 = _mm512_fnmadd_ps(av, b0, t10); t11 = _mm512_fnmadd_ps(av, b1, t11);
+        av = _mm512_set1_ps(a2[k]); t20 = _mm512_fnmadd_ps(av, b0, t20); t21 = _mm512_fnmadd_ps(av, b1, t21);
+        av = _mm512_set1_ps(a3[k]); t30 = _mm512_fnmadd_ps(av, b0, t30); t31 = _mm512_fnmadd_ps(av, b1, t31);
+        av = _mm512_set1_ps(a4[k]); t40 = _mm512_fnmadd_ps(av, b0, t40); t41 = _mm512_fnmadd_ps(av, b1, t41);
+        av = _mm512_set1_ps(a5[k]); t50 = _mm512_fnmadd_ps(av, b0, t50); t51 = _mm512_fnmadd_ps(av, b1, t51);
+    }
+    _mm512_storeu_ps(c0, t00); _mm512_storeu_ps(c0 + 16, t01);
+    _mm512_storeu_ps(c1, t10); _mm512_storeu_ps(c1 + 16, t11);
+    _mm512_storeu_ps(c2, t20); _mm512_storeu_ps(c2 + 16, t21);
+    _mm512_storeu_ps(c3, t30); _mm512_storeu_ps(c3 + 16, t31);
+    _mm512_storeu_ps(c4, t40); _mm512_storeu_ps(c4 + 16, t41);
+    _mm512_storeu_ps(c5, t50); _mm512_storeu_ps(c5 + 16, t51);
+}
+
+__attribute__((target("avx512f,fma")))
+static inline void mf_sgemm_6x16_mask_zmm(
+    float * __restrict C, size_t ldc,
+    const float * __restrict A, size_t lda,
+    const float * __restrict B, size_t ldb,
+    _uint_t klen, __mmask16 mk)
+{
+    float *c0 = C, *c1 = c0 + ldc, *c2 = c1 + ldc;
+    float *c3 = c2 + ldc, *c4 = c3 + ldc, *c5 = c4 + ldc;
+    __m512 t0 = _mm512_maskz_loadu_ps(mk, c0), t1 = _mm512_maskz_loadu_ps(mk, c1);
+    __m512 t2 = _mm512_maskz_loadu_ps(mk, c2), t3 = _mm512_maskz_loadu_ps(mk, c3);
+    __m512 t4 = _mm512_maskz_loadu_ps(mk, c4), t5 = _mm512_maskz_loadu_ps(mk, c5);
+    const float *a0 = A, *a1 = a0 + lda, *a2 = a1 + lda;
+    const float *a3 = a2 + lda, *a4 = a3 + lda, *a5 = a4 + lda;
+    _uint_t k;
+    for (k = 0; k < klen; ++k)
+    {
+        __m512 b0 = _mm512_maskz_loadu_ps(mk, B + (size_t)k * ldb);
+        t0 = _mm512_fnmadd_ps(_mm512_set1_ps(a0[k]), b0, t0);
+        t1 = _mm512_fnmadd_ps(_mm512_set1_ps(a1[k]), b0, t1);
+        t2 = _mm512_fnmadd_ps(_mm512_set1_ps(a2[k]), b0, t2);
+        t3 = _mm512_fnmadd_ps(_mm512_set1_ps(a3[k]), b0, t3);
+        t4 = _mm512_fnmadd_ps(_mm512_set1_ps(a4[k]), b0, t4);
+        t5 = _mm512_fnmadd_ps(_mm512_set1_ps(a5[k]), b0, t5);
+    }
+    _mm512_mask_storeu_ps(c0, mk, t0); _mm512_mask_storeu_ps(c1, mk, t1);
+    _mm512_mask_storeu_ps(c2, mk, t2); _mm512_mask_storeu_ps(c3, mk, t3);
+    _mm512_mask_storeu_ps(c4, mk, t4); _mm512_mask_storeu_ps(c5, mk, t5);
+}
+
+__attribute__((target("avx512f,fma")))
+static inline void mf_sgemm_4x48_zmm(
+    float * __restrict C, size_t ldc,
+    const float * __restrict A, size_t lda,
+    const float * __restrict B, size_t ldb,
+    _uint_t klen)
+{
+    float *c0 = C, *c1 = c0 + ldc, *c2 = c1 + ldc, *c3 = c2 + ldc;
+    __m512 t00 = _mm512_loadu_ps(c0), t01 = _mm512_loadu_ps(c0 + 16), t02 = _mm512_loadu_ps(c0 + 32);
+    __m512 t10 = _mm512_loadu_ps(c1), t11 = _mm512_loadu_ps(c1 + 16), t12 = _mm512_loadu_ps(c1 + 32);
+    __m512 t20 = _mm512_loadu_ps(c2), t21 = _mm512_loadu_ps(c2 + 16), t22 = _mm512_loadu_ps(c2 + 32);
+    __m512 t30 = _mm512_loadu_ps(c3), t31 = _mm512_loadu_ps(c3 + 16), t32 = _mm512_loadu_ps(c3 + 32);
+    const float *a0 = A, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda;
+    _uint_t k;
+    for (k = 0; k < klen; ++k)
+    {
+        const float *bk = B + (size_t)k * ldb;
+        __m512 b0 = _mm512_loadu_ps(bk);
+        __m512 b1 = _mm512_loadu_ps(bk + 16);
+        __m512 b2 = _mm512_loadu_ps(bk + 32);
+        __m512 av;
+        av = _mm512_set1_ps(a0[k]); t00 = _mm512_fnmadd_ps(av, b0, t00); t01 = _mm512_fnmadd_ps(av, b1, t01); t02 = _mm512_fnmadd_ps(av, b2, t02);
+        av = _mm512_set1_ps(a1[k]); t10 = _mm512_fnmadd_ps(av, b0, t10); t11 = _mm512_fnmadd_ps(av, b1, t11); t12 = _mm512_fnmadd_ps(av, b2, t12);
+        av = _mm512_set1_ps(a2[k]); t20 = _mm512_fnmadd_ps(av, b0, t20); t21 = _mm512_fnmadd_ps(av, b1, t21); t22 = _mm512_fnmadd_ps(av, b2, t22);
+        av = _mm512_set1_ps(a3[k]); t30 = _mm512_fnmadd_ps(av, b0, t30); t31 = _mm512_fnmadd_ps(av, b1, t31); t32 = _mm512_fnmadd_ps(av, b2, t32);
+    }
+    _mm512_storeu_ps(c0, t00); _mm512_storeu_ps(c0 + 16, t01); _mm512_storeu_ps(c0 + 32, t02);
+    _mm512_storeu_ps(c1, t10); _mm512_storeu_ps(c1 + 16, t11); _mm512_storeu_ps(c1 + 32, t12);
+    _mm512_storeu_ps(c2, t20); _mm512_storeu_ps(c2 + 16, t21); _mm512_storeu_ps(c2 + 32, t22);
+    _mm512_storeu_ps(c3, t30); _mm512_storeu_ps(c3 + 16, t31); _mm512_storeu_ps(c3 + 32, t32);
+}
+
+__attribute__((target("avx512f,fma")))
+static void mf_sgemm_sub_avx512(
+    float * __restrict C, size_t ldc,
+    const float * __restrict A, size_t lda,
+    const float * __restrict B, size_t ldb,
+    _uint_t r0, _uint_t r1, _uint_t c0, _uint_t c1, _uint_t klen)
+{
+    _uint_t r = r0, c;
+    if (klen == 0 || r0 >= r1 || c0 >= c1) return;
+    for (; r + 5U < r1; r += 6U)
+    {
+        c = c0;
+        for (; c + 47U < c1; c += 48U)
+            mf_sgemm_6x48_zmm(C + (size_t)r * ldc + c, ldc, A + (size_t)r * lda, lda, B + c, ldb, klen);
+        for (; c + 31U < c1; c += 32U)
+            mf_sgemm_6x32_zmm(C + (size_t)r * ldc + c, ldc, A + (size_t)r * lda, lda, B + c, ldb, klen);
+        for (; c + 15U < c1; c += 16U)
+            mf_sgemm_6x16_mask_zmm(C + (size_t)r * ldc + c, ldc, A + (size_t)r * lda, lda, B + c, ldb, klen, (__mmask16)0xFFFFU);
+        if (c < c1)
+            mf_sgemm_6x16_mask_zmm(C + (size_t)r * ldc + c, ldc, A + (size_t)r * lda, lda, B + c, ldb, klen, (__mmask16)((1U << (c1 - c)) - 1U));
+    }
+    if (r + 3U < r1)
+    {
+        c = c0;
+        for (; c + 47U < c1; c += 48U)
+            mf_sgemm_4x48_zmm(C + (size_t)r * ldc + c, ldc, A + (size_t)r * lda, lda, B + c, ldb, klen);
+        for (; c < c1; c += 16U)
+        {
+            _uint_t rem = c1 - c;
+            __mmask16 mk = (rem >= 16U) ? (__mmask16)0xFFFFU : (__mmask16)((1U << rem) - 1U);
+            float *p0 = C + (size_t)r * ldc + c, *p1 = p0 + ldc, *p2 = p1 + ldc, *p3 = p2 + ldc;
+            __m512 t0 = _mm512_maskz_loadu_ps(mk, p0), t1 = _mm512_maskz_loadu_ps(mk, p1);
+            __m512 t2 = _mm512_maskz_loadu_ps(mk, p2), t3 = _mm512_maskz_loadu_ps(mk, p3);
+            const float *a0 = A + (size_t)r * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda;
+            _uint_t k;
+            for (k = 0; k < klen; ++k)
+            {
+                __m512 b0 = _mm512_maskz_loadu_ps(mk, B + (size_t)k * ldb + c);
+                t0 = _mm512_fnmadd_ps(_mm512_set1_ps(a0[k]), b0, t0);
+                t1 = _mm512_fnmadd_ps(_mm512_set1_ps(a1[k]), b0, t1);
+                t2 = _mm512_fnmadd_ps(_mm512_set1_ps(a2[k]), b0, t2);
+                t3 = _mm512_fnmadd_ps(_mm512_set1_ps(a3[k]), b0, t3);
+            }
+            _mm512_mask_storeu_ps(p0, mk, t0); _mm512_mask_storeu_ps(p1, mk, t1);
+            _mm512_mask_storeu_ps(p2, mk, t2); _mm512_mask_storeu_ps(p3, mk, t3);
+        }
+        r += 4U;
+    }
+    for (; r < r1; ++r)
+    {
+        float *cr = C + (size_t)r * ldc;
+        const float *ar = A + (size_t)r * lda;
+        _uint_t k;
+        for (k = 0; k < klen; ++k)
+        {
+            float av = ar[k];
+            if (av == 0.0f) continue;
+            __m512 avv = _mm512_set1_ps(av);
+            const float *bk = B + (size_t)k * ldb;
+            c = c0;
+            for (; c + 15U < c1; c += 16U)
+                _mm512_storeu_ps(cr + c, _mm512_fnmadd_ps(avv, _mm512_loadu_ps(bk + c), _mm512_loadu_ps(cr + c)));
+            if (c < c1)
+            {
+                __mmask16 mk = (__mmask16)((1U << (c1 - c)) - 1U);
+                _mm512_mask_storeu_ps(cr + c, mk, _mm512_fnmadd_ps(avv, _mm512_maskz_loadu_ps(mk, bk + c), _mm512_maskz_loadu_ps(mk, cr + c)));
+            }
+        }
+    }
+}
+
+__attribute__((target("avx512f,fma")))
+static void mf_trsm_u12_f32_avx512(float * __restrict M, _uint_t ld, _uint_t b0, _uint_t b1, _uint_t c0, _uint_t c1)
+{
+    _uint_t b, r, c;
+    for (b = b0; b < b1; ++b)
+    {
+        const float * __restrict u_b = M + (size_t)b * ld;
+        for (r = b + 1U; r < b1; ++r)
+        {
+            float lval = M[(size_t)r * ld + b];
+            float * __restrict u_r = M + (size_t)r * ld;
+            __m512 lv;
+            if (lval == 0.0f) continue;
+            lv = _mm512_set1_ps(lval);
+            c = c0;
+            for (; c + 31U < c1; c += 32U)
+            {
+                __m512 v0 = _mm512_loadu_ps(u_r + c);
+                __m512 v1 = _mm512_loadu_ps(u_r + c + 16);
+                v0 = _mm512_fnmadd_ps(lv, _mm512_loadu_ps(u_b + c), v0);
+                v1 = _mm512_fnmadd_ps(lv, _mm512_loadu_ps(u_b + c + 16), v1);
+                _mm512_storeu_ps(u_r + c, v0);
+                _mm512_storeu_ps(u_r + c + 16, v1);
+            }
+            for (; c + 15U < c1; c += 16U)
+                _mm512_storeu_ps(u_r + c, _mm512_fnmadd_ps(lv, _mm512_loadu_ps(u_b + c), _mm512_loadu_ps(u_r + c)));
+            if (c < c1)
+            {
+                __mmask16 mk = (__mmask16)((1U << (c1 - c)) - 1U);
+                _mm512_mask_storeu_ps(u_r + c, mk, _mm512_fnmadd_ps(lv, _mm512_maskz_loadu_ps(mk, u_b + c), _mm512_maskz_loadu_ps(mk, u_r + c)));
+            }
+        }
+    }
+}
+
+__attribute__((target("avx512f")))
+static void mf_extend_add_rows_f32_avx512(
+    float * __restrict M, _uint_t ld,
+    const float * __restrict cb, _uint_t cld,
+    const _uint_t * __restrict rel, _uint_t cm, _uint_t r0, _uint_t r1)
+{
+    _uint_t r, j;
+    for (r = r0; r < r1; ++r)
+    {
+        float * __restrict dst = M + (size_t)rel[r] * ld;
+        const float * __restrict src = cb + (size_t)r * cld;
+        j = 0;
+        while (j + 15U < cm)
+        {
+            _uint_t q = rel[j];
+            if (rel[j + 15U] == q + 15U)
+            {
+                _mm512_storeu_ps(dst + q, _mm512_add_ps(_mm512_loadu_ps(dst + q), _mm512_loadu_ps(src + j)));
+                j += 16U;
+            }
+            else if (rel[j + 7U] == q + 7U)
+            {
+                _mm256_storeu_ps(dst + q, _mm256_add_ps(_mm256_loadu_ps(dst + q), _mm256_loadu_ps(src + j)));
+                j += 8U;
+            }
+            else
+            {
+                dst[q] += src[j];
+                j++;
+            }
+        }
+        while (j + 7U < cm)
+        {
+            _uint_t q = rel[j];
+            if (rel[j + 7U] == q + 7U)
+            {
+                _mm256_storeu_ps(dst + q, _mm256_add_ps(_mm256_loadu_ps(dst + q), _mm256_loadu_ps(src + j)));
+                j += 8U;
+            }
+            else
+            {
+                dst[q] += src[j];
+                j++;
+            }
+        }
+        for (; j < cm; ++j)
+            dst[rel[j]] += src[j];
+    }
+}
+
+__attribute__((target("avx512f,fma")))
+static inline float mf_dot_ps_avx512(const float * __restrict a, const float * __restrict b, _uint_t len)
+{
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+    _uint_t c = 0;
+    for (; c + 31U < len; c += 32U)
+    {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + c),      _mm512_loadu_ps(b + c),      acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + c + 16), _mm512_loadu_ps(b + c + 16), acc1);
+    }
+    for (; c + 15U < len; c += 16U)
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + c), _mm512_loadu_ps(b + c), acc0);
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+    for (; c < len; ++c) sum += a[c] * b[c];
+    return sum;
+}
+#endif /* NICS_MF_CAN_AVX512 */
+
+static void mf_sgemm_sub(
+    float * __restrict C, size_t ldc,
+    const float * __restrict A, size_t lda,
+    const float * __restrict B, size_t ldb,
+    _uint_t r0, _uint_t r1, _uint_t c0, _uint_t c1, _uint_t klen)
+{
+    _uint_t r, c, k;
+    if (klen == 0 || r0 >= r1 || c0 >= c1) return;
+#if defined(NICS_MF_CAN_AVX512)
+    if (mf_use_avx512f())
+    {
+        mf_sgemm_sub_avx512(C, ldc, A, lda, B, ldb, r0, r1, c0, c1, klen);
+        return;
+    }
+#endif
+    r = r0;
+#if defined(__AVX2__) && defined(__FMA__)
+    for (; r + 3U < r1; r += 4U)
+    {
+        float *p0 = C + (size_t)r * ldc, *p1 = p0 + ldc, *p2 = p1 + ldc, *p3 = p2 + ldc;
+        const float *a0 = A + (size_t)r * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda;
+        c = c0;
+        for (; c + 23U < c1; c += 24U)
+        {
+            __m256 t00 = _mm256_loadu_ps(p0 + c), t01 = _mm256_loadu_ps(p0 + c + 8), t02 = _mm256_loadu_ps(p0 + c + 16);
+            __m256 t10 = _mm256_loadu_ps(p1 + c), t11 = _mm256_loadu_ps(p1 + c + 8), t12 = _mm256_loadu_ps(p1 + c + 16);
+            __m256 t20 = _mm256_loadu_ps(p2 + c), t21 = _mm256_loadu_ps(p2 + c + 8), t22 = _mm256_loadu_ps(p2 + c + 16);
+            __m256 t30 = _mm256_loadu_ps(p3 + c), t31 = _mm256_loadu_ps(p3 + c + 8), t32 = _mm256_loadu_ps(p3 + c + 16);
+            for (k = 0; k < klen; ++k)
+            {
+                const float *bk = B + (size_t)k * ldb + c;
+                __m256 b0 = _mm256_loadu_ps(bk), b1 = _mm256_loadu_ps(bk + 8), b2 = _mm256_loadu_ps(bk + 16);
+                __m256 av;
+                av = _mm256_set1_ps(a0[k]); t00 = _mm256_fnmadd_ps(av, b0, t00); t01 = _mm256_fnmadd_ps(av, b1, t01); t02 = _mm256_fnmadd_ps(av, b2, t02);
+                av = _mm256_set1_ps(a1[k]); t10 = _mm256_fnmadd_ps(av, b0, t10); t11 = _mm256_fnmadd_ps(av, b1, t11); t12 = _mm256_fnmadd_ps(av, b2, t12);
+                av = _mm256_set1_ps(a2[k]); t20 = _mm256_fnmadd_ps(av, b0, t20); t21 = _mm256_fnmadd_ps(av, b1, t21); t22 = _mm256_fnmadd_ps(av, b2, t22);
+                av = _mm256_set1_ps(a3[k]); t30 = _mm256_fnmadd_ps(av, b0, t30); t31 = _mm256_fnmadd_ps(av, b1, t31); t32 = _mm256_fnmadd_ps(av, b2, t32);
+            }
+            _mm256_storeu_ps(p0 + c, t00); _mm256_storeu_ps(p0 + c + 8, t01); _mm256_storeu_ps(p0 + c + 16, t02);
+            _mm256_storeu_ps(p1 + c, t10); _mm256_storeu_ps(p1 + c + 8, t11); _mm256_storeu_ps(p1 + c + 16, t12);
+            _mm256_storeu_ps(p2 + c, t20); _mm256_storeu_ps(p2 + c + 8, t21); _mm256_storeu_ps(p2 + c + 16, t22);
+            _mm256_storeu_ps(p3 + c, t30); _mm256_storeu_ps(p3 + c + 8, t31); _mm256_storeu_ps(p3 + c + 16, t32);
+        }
+        for (; c < c1; ++c)
+        {
+            float s0 = p0[c], s1 = p1[c], s2 = p2[c], s3 = p3[c];
+            for (k = 0; k < klen; ++k)
+            {
+                float bv = B[(size_t)k * ldb + c];
+                s0 -= a0[k] * bv; s1 -= a1[k] * bv; s2 -= a2[k] * bv; s3 -= a3[k] * bv;
+            }
+            p0[c] = s0; p1[c] = s1; p2[c] = s2; p3[c] = s3;
+        }
+    }
+#endif
+    for (; r < r1; ++r)
+    {
+        float *cr = C + (size_t)r * ldc;
+        const float *ar = A + (size_t)r * lda;
+        for (k = 0; k < klen; ++k)
+        {
+            float av = ar[k];
+            const float *bk = B + (size_t)k * ldb;
+            if (av == 0.0f) continue;
+            for (c = c0; c < c1; ++c) cr[c] -= av * bk[c];
+        }
+    }
+}
+
+static inline void mf_extend_add_rows_f32(
+    float * __restrict M, _uint_t ld,
+    const float * __restrict cb, _uint_t cld,
+    const _uint_t * __restrict rel, _uint_t cm, _uint_t r0, _uint_t r1)
+{
+    _uint_t r, j;
+#if defined(NICS_MF_CAN_AVX512)
+    if (mf_use_avx512f() && cm >= 8U)
+    {
+        mf_extend_add_rows_f32_avx512(M, ld, cb, cld, rel, cm, r0, r1);
+        return;
+    }
+#endif
+    for (r = r0; r < r1; ++r)
+    {
+        float * __restrict dst = M + (size_t)rel[r] * ld;
+        const float * __restrict src = cb + (size_t)r * cld;
+        j = 0;
+#if defined(__AVX2__)
+        while (j + 7U < cm)
+        {
+            _uint_t q = rel[j];
+            if (rel[j + 7U] == q + 7U)
+            {
+                _mm256_storeu_ps(dst + q, _mm256_add_ps(_mm256_loadu_ps(dst + q), _mm256_loadu_ps(src + j)));
+                j += 8U;
+            }
+            else
+            {
+                dst[q] += src[j];
+                j++;
+            }
+        }
+#endif
+        for (; j < cm; ++j)
+            dst[rel[j]] += src[j];
+    }
+}
+
+static inline float mf_dot_ps(const float * __restrict a, const float * __restrict b, _uint_t len)
+{
+    _uint_t c = 0;
+    float sum = 0.0f;
+#if defined(NICS_MF_CAN_AVX512)
+    if (len >= 64U && mf_use_avx512f())
+        return mf_dot_ps_avx512(a, b, len);
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+    if (len >= 16U)
+    {
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        float t[8];
+        for (; c + 15U < len; c += 16U)
+        {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + c),     _mm256_loadu_ps(b + c),     acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + c + 8), _mm256_loadu_ps(b + c + 8), acc1);
+        }
+        _mm256_storeu_ps(t, _mm256_add_ps(acc0, acc1));
+        sum = ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]));
+    }
+#endif
+    for (; c < len; ++c) sum += a[c] * b[c];
+    return sum;
+}
+
+static int mf32_ensure_pools(NicsMFPlan *p)
+{
+    _uint_t s;
+    if (!p->lu_pool32)
+    {
+        void *np = NULL;
+        size_t sz = p->lu_pool_sz ? p->lu_pool_sz : 1ULL;
+        if (posix_memalign(&np, 64, sz * sizeof(float)) != 0)
+            return NICS_ERR_OOM;
+        p->lu_pool32 = (float *)np;
+        for (s = 0; s < p->nsn; ++s)
+        {
+            NicsMFSN *sn = &p->sns[s];
+            sn->D32 = sn->D ? (p->lu_pool32 + (size_t)(sn->D - p->lu_pool)) : NULL;
+            sn->U32 = sn->U ? (p->lu_pool32 + (size_t)(sn->U - p->lu_pool)) : NULL;
+            sn->L32 = sn->L ? (p->lu_pool32 + (size_t)(sn->L - p->lu_pool)) : NULL;
+        }
+    }
+    if (!p->diag_inv32)
+    {
+        p->diag_inv32 = (float *)malloc((p->n ? (size_t)p->n : 1ULL) * sizeof(float));
+        if (!p->diag_inv32) return NICS_ERR_OOM;
+    }
+    if (!p->solve_y32)
+    {
+        p->solve_y32 = (float *)malloc((p->n ? (size_t)p->n : 1ULL) * sizeof(float));
+        if (!p->solve_y32) return NICS_ERR_OOM;
+    }
+    if (!p->mf32_dscale_r)
+    {
+        p->mf32_dscale_r = (double *)malloc((p->n ? (size_t)p->n : 1ULL) * sizeof(double));
+        if (!p->mf32_dscale_r) return NICS_ERR_OOM;
+    }
+    if (!p->mf32_dscale_c)
+    {
+        p->mf32_dscale_c = (double *)malloc((p->n ? (size_t)p->n : 1ULL) * sizeof(double));
+        if (!p->mf32_dscale_c) return NICS_ERR_OOM;
+    }
+    if (p->max_front32_d == 0)
+    {
+        size_t mf = 0;
+        for (s = 0; s < p->nsn; ++s)
+        {
+            _uint_t F = p->sns[s].bs + p->sns[s].m;
+            _uint_t ld = (F + 15U) & ~15U;
+            size_t need = (size_t)F * (size_t)ld;
+            if (need > mf) mf = need;
+        }
+        p->max_front32_d = mf ? mf : 16ULL;
+    }
+    return NICS_OK;
+}
+
+static void mf32_prepare_dscale(const NicsLUContext *ctx, NicsMFPlan *p, const double *ax)
+{
+    _uint_t n = ctx->n, i, k;
+    const _uint_t *ap = ctx->a_ap;
+    const _uint_t *ai = ctx->a_ai;
+    double gmax = 0.0, smin = 1e300, smax = 0.0;
+
+    if (!p->mf32_dscale_r || !p->mf32_dscale_c || !p->solve_y || n == 0)
+    {
+        p->mf32_has_dscale = 0;
+        return;
+    }
+    for (i = 0; i < n; ++i)
+    {
+        size_t p0 = ap[i], p1 = ap[i + 1U], pt;
+        double rm = 0.0, da = 0.0, sv;
+        for (pt = p0; pt < p1; ++pt)
+        {
+            double av = fabs(ax[pt]);
+            if (av > rm) rm = av;
+            if (ai[pt] == i) da = av;
+        }
+        sv = (da > 1e-4 * rm) ? da : rm;
+        p->mf32_dscale_c[i] = sv; /* scratch */
+        if (rm > gmax) gmax = rm;
+        if (sv > 0.0 && isfinite(sv))
+        {
+            if (sv < smin) smin = sv;
+            if (sv > smax) smax = sv;
+        }
+    }
+    if (gmax > 0.0 && isfinite(gmax) && smin >= 1e-4 && smax <= 1e4 && (smax / smin) <= 1e3)
+    {
+        p->mf32_has_dscale = 0;
+        return;
+    }
+    p->mf32_has_dscale = 1;
+    for (i = 0; i < n; ++i)
+    {
+        double sv = p->mf32_dscale_c[i];
+        double d = 1.0;
+        if (sv > 0.0 && isfinite(sv))
+        {
+            int e = 0;
+            (void)frexp(sv, &e);
+            d = ldexp(1.0, -(e >> 1));
+        }
+        p->solve_y[i] = d;
+    }
+    for (k = 0; k < n; ++k)
+    {
+        p->mf32_dscale_r[k] = p->solve_y[ctx->row_perm[k]];
+        p->mf32_dscale_c[k] = p->solve_y[ctx->col_perm[k]];
+    }
+}
+
+double nics_mf32_mwb_entry_scale(const NicsLUContext *ctx, _uint_t step_r, _uint_t step_c)
+{
+    const NicsMFPlan *p = ctx ? (const NicsMFPlan *)ctx->mf_plan : NULL;
+    if (!ctx || !ctx->mf32_active || !p || !p->mf32_has_dscale) return 1.0;
+    if (!p->mf32_dscale_r || !p->mf32_dscale_c || step_r >= p->n || step_c >= p->n) return 1.0;
+    return p->mf32_dscale_r[step_r] * p->mf32_dscale_c[step_c];
+}
+
+static int mf32_ensure_subtree_cbs(NicsMFPlan *p)
+{
+    _uint_t s;
+    if (p->alloc_threads32) return NICS_OK;
+    if (p->spine_pool_req > 0)
+    {
+        void *np = NULL;
+        if (posix_memalign(&np, 64, p->spine_pool_req * sizeof(float)) != 0)
+            return NICS_ERR_OOM;
+        p->spine_pool32 = (float *)np;
+        for (s = 0; s < p->nsn; ++s)
+        {
+            size_t off = p->sns[s].spine_cb_off;
+            p->sns[s].spine_cb32 = (off != (size_t)-1) ? (p->spine_pool32 + off) : NULL;
+        }
+    }
+    p->alloc_threads32 = 1;
+    return NICS_OK;
+}
+
+static int mf32_ensure_worker_bufs(NicsMFPlan *p, int tid, size_t need_cb, size_t need_front)
+{
+    if (need_cb > p->cb_caps32[tid])
+    {
+        void *np = NULL;
+        free(p->cb_stacks32[tid]);
+        if (posix_memalign(&np, 64, (need_cb ? need_cb : 16ULL) * sizeof(float)) != 0)
+        { p->cb_stacks32[tid] = NULL; p->cb_caps32[tid] = 0; return NICS_ERR_OOM; }
+        p->cb_stacks32[tid] = (float *)np;
+        p->cb_caps32[tid] = need_cb ? need_cb : 16ULL;
+    }
+    if (need_front > p->front_caps32[tid])
+    {
+        void *np = NULL;
+        free(p->front_bufs32[tid]);
+        if (posix_memalign(&np, 64, (need_front ? need_front : 16ULL) * sizeof(float)) != 0)
+        { p->front_bufs32[tid] = NULL; p->front_caps32[tid] = 0; return NICS_ERR_OOM; }
+        p->front_bufs32[tid] = (float *)np;
+        p->front_caps32[tid] = need_front ? need_front : 16ULL;
+    }
+    return NICS_OK;
+}
+
+static inline int mf32_bad_input(double v)
+{
+    if (v == 0.0) return 0;
+    if (nics_is_bad_double(v)) return 1;
+    return (fabs(v) > 1e18);
+}
+
+static inline int mf32_bad_pivot(float piv, float rmax)
+{
+    float ap = fabsf(piv);
+    if (!isfinite(piv) || ap == 0.0f || ap <= 1e-30f || ap >= 1e30f) return 1;
+    return (ap < 1e-5f * rmax);
+}
+
+static int mf32_panel_and_copy(
+    const NicsLUContext *ctx,
+    NicsMFPlan *p,
+    NicsMFSN *sn,
+    float *M,
+    _uint_t ld,
+    _uint_t *sing_row)
+{
+    _uint_t bs = sn->bs, m = sn->m, F = bs + m, i, b0, b;
+    float *diag_inv32 = p->diag_inv32;
+    const _uint_t PB = 32U;
+
+    for (b0 = 0; b0 < bs; b0 += PB)
+    {
+        _uint_t b1 = b0 + PB;
+        if (b1 > bs) b1 = bs;
+        for (b = b0; b < b1; ++b)
+        {
+            float piv = M[(size_t)b * ld + b];
+            float apiv = fabsf(piv), rmax = apiv, inv;
+            _uint_t c, r;
+            for (c = b + 1U; c < b1; ++c)
+            {
+                float av = fabsf(M[(size_t)b * ld + c]);
+                if (av > rmax) rmax = av;
+            }
+            if (mf32_bad_pivot(piv, rmax))
+            {
+                *sing_row = ctx->row_perm[sn->s0 + b];
+                return NICS_ERR_NUM_SINGULAR;
+            }
+            inv = 1.0f / piv;
+            diag_inv32[sn->s0 + b] = inv;
+            {
+                const float *u_row = M + (size_t)b * ld;
+                for (r = b + 1U; r < F; ++r)
+                {
+                    float *mr = M + (size_t)r * ld;
+                    float lval = mr[b] * inv;
+                    mr[b] = lval;
+                    if (lval != 0.0f)
+                    {
+                        for (c = b + 1U; c < b1; ++c)
+                            mr[c] -= lval * u_row[c];
+                    }
+                }
+            }
+        }
+        if (b1 < F)
+        {
+#if defined(NICS_MF_CAN_AVX512)
+            if (mf_use_avx512f())
+                mf_trsm_u12_f32_avx512(M, ld, b0, b1, b1, F);
+            else
+#endif
+            {
+                _uint_t r, c;
+                for (b = b0; b < b1; ++b)
+                {
+                    const float *u_b = M + (size_t)b * ld;
+                    for (r = b + 1U; r < b1; ++r)
+                    {
+                        float lval = M[(size_t)r * ld + b];
+                        float *u_r = M + (size_t)r * ld;
+                        if (lval == 0.0f) continue;
+                        for (c = b1; c < F; ++c) u_r[c] -= lval * u_b[c];
+                    }
+                }
+            }
+            if (ctx->par_check_piv_stab)
+            {
+                _uint_t c;
+                for (b = b0; b < b1; ++b)
+                {
+                    float apiv = fabsf(M[(size_t)b * ld + b]);
+                    float thr = apiv * 1e5f;
+                    const float *u_b = M + (size_t)b * ld;
+                    for (c = b1; c < F; ++c)
+                    {
+                        float av = fabsf(u_b[c]);
+                        if (!isfinite(av) || av > thr)
+                        {
+                            *sing_row = ctx->row_perm[sn->s0 + b];
+                            return NICS_ERR_NUM_SINGULAR;
+                        }
+                    }
+                }
+            }
+            if (b1 < bs)
+            {
+                mf_sgemm_sub(M + (size_t)b1 * ld + b1, ld,
+                             M + (size_t)b1 * ld + b0, ld,
+                             M + (size_t)b0 * ld + b1, ld,
+                             0, F - b1, 0, F - b1, b1 - b0);
+            }
+        }
+    }
+
+    for (i = 0; i < bs; ++i)
+        memcpy(sn->D32 + (size_t)i * sn->bs_ld, M + (size_t)i * ld, (size_t)bs * sizeof(float));
+    if (m > 0)
+    {
+        for (i = 0; i < bs; ++i)
+            memcpy(sn->U32 + (size_t)i * sn->m_ld, M + (size_t)i * ld + bs, (size_t)m * sizeof(float));
+        for (i = 0; i < m; ++i)
+            memcpy(sn->L32 + (size_t)i * sn->bs_ld, M + (size_t)(bs + i) * ld, (size_t)bs * sizeof(float));
+    }
+    return NICS_OK;
+}
+
+static int mf32_run_subtree(
+    NicsLUContext *ctx,
+    NicsMFPlan *p,
+    _uint_t s,
+    int tid,
+    const double *ax,
+    size_t sp_in,
+    size_t *sp_out)
+{
+    NicsMFSN *sn = &p->sns[s];
+    _uint_t bs = sn->bs, m = sn->m, F = bs + m, ld = (F + 15U) & ~15U;
+    _uint_t ci, i;
+    size_t *ch_sp_ptr = p->ch_sp_buf + sn->ch_off;
+    size_t sp = sp_in;
+    float *cb_stack = p->cb_stacks32[tid];
+    float *M = p->front_bufs32[tid];
+    int rc;
+
+    for (ci = 0; ci < sn->nchild; ++ci)
+    {
+        _uint_t ch = p->children[sn->ch_off + ci];
+        ch_sp_ptr[ci] = sp;
+        rc = mf32_run_subtree(ctx, p, ch, tid, ax, sp, &sp);
+        if (rc != NICS_OK) return rc;
+    }
+
+    memset(M, 0, (size_t)F * ld * sizeof(float));
+    if (p->mf32_has_dscale)
+    {
+        const double *dr = p->mf32_dscale_r;
+        const double *dc = p->mf32_dscale_c;
+        const _uint_t *cols = sn->cols;
+        _uint_t s0 = sn->s0;
+        for (i = 0; i < sn->nscat; ++i)
+        {
+            const NicsMFScat *sc = &sn->scats[i];
+            _uint_t gr = (sc->r < bs) ? (s0 + sc->r) : cols[sc->r - bs];
+            _uint_t gc = (sc->c < bs) ? (s0 + sc->c) : cols[sc->c - bs];
+            double v = ax[sc->ax_pos] * (dr[gr] * dc[gc]);
+            if (mf32_bad_input(v))
+            {
+                p->par_sing_row = ctx->row_perm[s0];
+                return NICS_ERR_ABNORMAL_VAL;
+            }
+            M[(size_t)sc->r * ld + sc->c] = (float)v;
+        }
+    }
+    else
+    {
+        for (i = 0; i < sn->nscat; ++i)
+        {
+            const NicsMFScat *sc = &sn->scats[i];
+            double v = ax[sc->ax_pos];
+            if (mf32_bad_input(v))
+            {
+                p->par_sing_row = ctx->row_perm[sn->s0];
+                return NICS_ERR_ABNORMAL_VAL;
+            }
+            M[(size_t)sc->r * ld + sc->c] = (float)v;
+        }
+    }
+
+    for (ci = 0; ci < sn->nchild; ++ci)
+    {
+        const NicsMFSN *ch = &p->sns[p->children[sn->ch_off + ci]];
+        const float *cb = cb_stack + ch_sp_ptr[ci];
+        mf_extend_add_rows_f32(M, ld, cb, ch->m_ld, ch->rel, ch->m, 0, ch->m);
+    }
+
+    rc = mf32_panel_and_copy(ctx, p, sn, M, ld, &p->par_sing_row);
+    if (rc != NICS_OK) return rc;
+
+    if (m > 0)
+    {
+        _uint_t PB = 32U;
+        _uint_t last_b0 = (bs > 0) ? (((bs - 1U) / PB) * PB) : 0;
+        _uint_t klen = bs - last_b0;
+        float *cb_out;
+        mf_sgemm_sub(M + (size_t)bs * ld + bs, ld,
+                     M + (size_t)bs * ld + last_b0, ld,
+                     M + (size_t)last_b0 * ld + bs, ld,
+                     0, m, 0, m, klen);
+        cb_out = cb_stack + sp_in;
+        for (i = 0; i < m; ++i)
+            memcpy(cb_out + (size_t)i * sn->m_ld, M + (size_t)(bs + i) * ld + bs, (size_t)m * sizeof(float));
+        *sp_out = sp_in + (size_t)m * sn->m_ld;
+    }
+    else
+    {
+        *sp_out = sp_in;
+    }
+    return NICS_OK;
+}
+
+void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
+{
+    NicsMFPlan *p = (NicsMFPlan *)ctx->mf_plan;
+    int n_act = ctx->workers_active;
+    int my_gen = 0;
+    const double *ax = p->par_ax;
+    _uint_t i;
+    unsigned int old_csr = mf32_enter_ftz_daz();
+
+    if (mf32_ensure_worker_bufs(p, tid, p->max_sub_cb, p->max_front32_d) != NICS_OK)
+    {
+        int exp = NICS_OK;
+        __atomic_compare_exchange_n(&p->par_error, &exp, NICS_ERR_OOM, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    }
+    mf_barrier_wait(p, n_act, &my_gen);
+
+    int pmode = p->par_partial_mode;
+    int skip_clean_subs = (pmode == 2 || pmode == 3 || (pmode == 1 && p->sub_cbs32_valid));
+    int use_lazy_cb = (pmode == 1 || pmode == 2);
+    int sub_limit = skip_clean_subs ? (int)p->n_dirty_subs : (int)p->n_subtrees;
+
+    for (;;)
+    {
+        int idx, rc;
+        _uint_t s;
+        NicsMFSN *sn;
+        size_t sp_out = 0;
+        if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+        idx = __atomic_fetch_add(&p->par_next_sub, 1, __ATOMIC_RELAXED);
+        if (idx >= sub_limit) break;
+        s = skip_clean_subs ? p->dirty_subs[idx] : p->subtrees[idx];
+        sn = &p->sns[s];
+        rc = mf32_run_subtree(ctx, p, s, tid, ax, 0, &sp_out);
+        if (rc != NICS_OK)
+        {
+            int exp = NICS_OK;
+            __atomic_compare_exchange_n(&p->par_error, &exp, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            break;
+        }
+        if (sn->m > 0 && sn->spine_cb32)
+            memcpy(sn->spine_cb32, p->cb_stacks32[tid], (size_t)sn->m * sn->m_ld * sizeof(float));
+    }
+
+    if (p->n_spine > 0)
+    {
+        int synced = 1;
+        mf_barrier_wait(p, n_act, &my_gen);
+        for (i = 0; i < p->n_spine; ++i)
+        {
+            _uint_t s = p->spine_order[i];
+            NicsMFSN *sn = &p->sns[s];
+            if (pmode == 2 && !p->dirty_sn[s]) continue;
+            _uint_t bs = sn->bs, m = sn->m, F = bs + m;
+            _uint_t ld = (F + 15U) & ~15U;
+            float *M = p->front_bufs32[0];
+            float *dst_cb = use_lazy_cb ? sn->lazy_cb32 : sn->spine_cb32;
+            const _uint_t PB = 32U;
+            _uint_t b0;
+            int is_par = (sn->self_flops >= 2.0e6 && F >= 128U && n_act > 1);
+
+            if (!is_par)
+            {
+                if (tid == 0 && __atomic_load_n(&p->par_error, __ATOMIC_RELAXED) == NICS_OK)
+                {
+                    _uint_t ci, r;
+                    int rc = NICS_OK;
+                    memset(M, 0, (size_t)F * ld * sizeof(float));
+                    if (p->mf32_has_dscale)
+                    {
+                        const double *dr = p->mf32_dscale_r, *dc = p->mf32_dscale_c;
+                        const _uint_t *cols = sn->cols;
+                        _uint_t s0 = sn->s0;
+                        for (r = 0; r < sn->nscat; ++r)
+                        {
+                            const NicsMFScat *sc = &sn->scats[r];
+                            _uint_t gr = (sc->r < bs) ? (s0 + sc->r) : cols[sc->r - bs];
+                            _uint_t gc = (sc->c < bs) ? (s0 + sc->c) : cols[sc->c - bs];
+                            double v = ax[sc->ax_pos] * (dr[gr] * dc[gc]);
+                            if (mf32_bad_input(v)) { rc = NICS_ERR_ABNORMAL_VAL; break; }
+                            M[(size_t)sc->r * ld + sc->c] = (float)v;
+                        }
+                    }
+                    else
+                    {
+                        for (r = 0; r < sn->nscat; ++r)
+                        {
+                            const NicsMFScat *sc = &sn->scats[r];
+                            double v = ax[sc->ax_pos];
+                            if (mf32_bad_input(v)) { rc = NICS_ERR_ABNORMAL_VAL; break; }
+                            M[(size_t)sc->r * ld + sc->c] = (float)v;
+                        }
+                    }
+                    if (rc == NICS_OK)
+                    {
+                        for (ci = 0; ci < sn->nchild; ++ci)
+                        {
+                            const NicsMFSN *ch = &p->sns[p->children[sn->ch_off + ci]];
+                            const float *ch_cb = (use_lazy_cb && ch->is_spine) ? ch->lazy_cb32 : ch->spine_cb32;
+                            mf_extend_add_rows_f32(M, ld, ch_cb, ch->m_ld, ch->rel, ch->m, 0, ch->m);
+                        }
+                        rc = mf32_panel_and_copy(ctx, p, sn, M, ld, &p->par_sing_row);
+                    }
+                    if (rc != NICS_OK)
+                    {
+                        int exp = NICS_OK;
+                        __atomic_compare_exchange_n(&p->par_error, &exp, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                    }
+                    else if (m > 0 && dst_cb)
+                    {
+                        _uint_t last_b0 = (bs > 0) ? (((bs - 1U) / 32U) * 32U) : 0;
+                        mf_sgemm_sub(M + (size_t)bs * ld + bs, ld,
+                                     M + (size_t)bs * ld + last_b0, ld,
+                                     M + (size_t)last_b0 * ld + bs, ld,
+                                     0, m, 0, m, bs - last_b0);
+                        for (r = 0; r < m; ++r)
+                            memcpy(dst_cb + (size_t)r * sn->m_ld, M + (size_t)(bs + r) * ld + bs, (size_t)m * sizeof(float));
+                    }
+                }
+                synced = 0;
+                continue;
+            }
+
+            if (!synced) mf_barrier_wait(p, n_act, &my_gen);
+            if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+
+            {
+                _uint_t z0 = ((_uint_t)tid * F) / (_uint_t)n_act;
+                _uint_t z1 = ((_uint_t)(tid + 1) * F) / (_uint_t)n_act;
+                if (z0 < z1)
+                    memset(M + (size_t)z0 * ld, 0, (size_t)(z1 - z0) * ld * sizeof(float));
+            }
+            mf_barrier_wait(p, n_act, &my_gen);
+
+            if (tid == 0)
+            {
+                _uint_t r;
+                if (p->mf32_has_dscale)
+                {
+                    const double *dr = p->mf32_dscale_r, *dc = p->mf32_dscale_c;
+                    const _uint_t *cols = sn->cols;
+                    _uint_t s0 = sn->s0;
+                    for (r = 0; r < sn->nscat; ++r)
+                    {
+                        const NicsMFScat *sc = &sn->scats[r];
+                        _uint_t gr = (sc->r < bs) ? (s0 + sc->r) : cols[sc->r - bs];
+                        _uint_t gc = (sc->c < bs) ? (s0 + sc->c) : cols[sc->c - bs];
+                        double v = ax[sc->ax_pos] * (dr[gr] * dc[gc]);
+                        if (mf32_bad_input(v))
+                        {
+                            int exp = NICS_OK;
+                            p->par_sing_row = ctx->row_perm[s0];
+                            __atomic_compare_exchange_n(&p->par_error, &exp, NICS_ERR_ABNORMAL_VAL, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                            break;
+                        }
+                        M[(size_t)sc->r * ld + sc->c] = (float)v;
+                    }
+                }
+                else
+                {
+                    for (r = 0; r < sn->nscat; ++r)
+                    {
+                        const NicsMFScat *sc = &sn->scats[r];
+                        double v = ax[sc->ax_pos];
+                        if (mf32_bad_input(v))
+                        {
+                            int exp = NICS_OK;
+                            p->par_sing_row = ctx->row_perm[sn->s0];
+                            __atomic_compare_exchange_n(&p->par_error, &exp, NICS_ERR_ABNORMAL_VAL, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                            break;
+                        }
+                        M[(size_t)sc->r * ld + sc->c] = (float)v;
+                    }
+                }
+                p->shared_M32 = M;
+                p->shared_ld = ld;
+            }
+            mf_barrier_wait(p, n_act, &my_gen);
+            if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+
+            {
+                _uint_t ci;
+                for (ci = 0; ci < sn->nchild; ++ci)
+                {
+                    const NicsMFSN *ch = &p->sns[p->children[sn->ch_off + ci]];
+                    const float *ch_cb = (use_lazy_cb && ch->is_spine) ? ch->lazy_cb32 : ch->spine_cb32;
+                    _uint_t cm = ch->m;
+                    if (cm >= 32U)
+                    {
+                        _uint_t r0 = ((_uint_t)tid * cm) / (_uint_t)n_act;
+                        _uint_t r1 = ((_uint_t)(tid + 1) * cm) / (_uint_t)n_act;
+                        if (r0 < r1)
+                            mf_extend_add_rows_f32(M, ld, ch_cb, ch->m_ld, ch->rel, cm, r0, r1);
+                        mf_barrier_wait(p, n_act, &my_gen);
+                    }
+                }
+                if (tid == 0)
+                {
+                    for (ci = 0; ci < sn->nchild; ++ci)
+                    {
+                        const NicsMFSN *ch = &p->sns[p->children[sn->ch_off + ci]];
+                        if (ch->m < 32U && ch->m > 0)
+                        {
+                            const float *ch_cb = (use_lazy_cb && ch->is_spine) ? ch->lazy_cb32 : ch->spine_cb32;
+                            mf_extend_add_rows_f32(M, ld, ch_cb, ch->m_ld, ch->rel, ch->m, 0, ch->m);
+                        }
+                    }
+                }
+            }
+
+            for (b0 = 0; b0 < bs; b0 += PB)
+            {
+                _uint_t b1 = b0 + PB;
+                if (b1 > bs) b1 = bs;
+
+                mf_barrier_wait(p, n_act, &my_gen);
+                if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+
+                if (tid == 0)
+                {
+                    float *diag_inv32 = p->diag_inv32;
+                    _uint_t b;
+                    for (b = b0; b < b1; ++b)
+                    {
+                        float piv = M[(size_t)b * ld + b];
+                        float apiv = fabsf(piv), rmax = apiv, inv;
+                        _uint_t c, r;
+                        for (c = b + 1U; c < b1; ++c)
+                        {
+                            float av = fabsf(M[(size_t)b * ld + c]);
+                            if (av > rmax) rmax = av;
+                        }
+                        if (mf32_bad_pivot(piv, rmax))
+                        {
+                            int exp = NICS_OK;
+                            p->par_sing_row = ctx->row_perm[sn->s0 + b];
+                            __atomic_compare_exchange_n(&p->par_error, &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                            break;
+                        }
+                        inv = 1.0f / piv;
+                        diag_inv32[sn->s0 + b] = inv;
+                        {
+                            const float *u_row = M + (size_t)b * ld;
+                            for (r = b + 1U; r < b1; ++r)
+                            {
+                                float *mr = M + (size_t)r * ld;
+                                float lval = mr[b] * inv;
+                                mr[b] = lval;
+                                if (lval != 0.0f)
+                                {
+                                    for (c = b + 1U; c < b1; ++c)
+                                        mr[c] -= lval * u_row[c];
+                                }
+                            }
+                        }
+                    }
+                }
+
+                mf_barrier_wait(p, n_act, &my_gen);
+                if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+
+                if (b1 < F)
+                {
+                    _uint_t ncol = F - b1;
+                    const float *diag_inv32 = p->diag_inv32;
+                    {
+                        _uint_t r0 = b1 + ((_uint_t)tid * ncol) / (_uint_t)n_act;
+                        _uint_t r1 = b1 + ((_uint_t)(tid + 1) * ncol) / (_uint_t)n_act;
+                        _uint_t r, b, c;
+                        for (r = r0; r < r1; ++r)
+                        {
+                            float *mr = M + (size_t)r * ld;
+                            for (b = b0; b < b1; ++b)
+                            {
+                                float lval = mr[b] * diag_inv32[sn->s0 + b];
+                                mr[b] = lval;
+                                if (lval != 0.0f)
+                                {
+                                    const float *u_row = M + (size_t)b * ld;
+                                    for (c = b + 1U; c < b1; ++c)
+                                        mr[c] -= lval * u_row[c];
+                                }
+                            }
+                        }
+                    }
+                    {
+                        _uint_t nblk16 = (ncol + 15U) / 16U;
+                        _uint_t c0 = b1 + (((_uint_t)tid * nblk16) / (_uint_t)n_act) * 16U;
+                        _uint_t c1 = b1 + (((_uint_t)(tid + 1) * nblk16) / (_uint_t)n_act) * 16U;
+                        if (c0 > F) c0 = F;
+                        if (c1 > F) c1 = F;
+                        if (c0 < c1)
+                        {
+#if defined(NICS_MF_CAN_AVX512)
+                            if (mf_use_avx512f())
+                                mf_trsm_u12_f32_avx512(M, ld, b0, b1, c0, c1);
+                            else
+#endif
+                            {
+                                _uint_t b, r, c;
+                                for (b = b0; b < b1; ++b)
+                                {
+                                    const float *u_b = M + (size_t)b * ld;
+                                    for (r = b + 1U; r < b1; ++r)
+                                    {
+                                        float lval = M[(size_t)r * ld + b];
+                                        float *u_r = M + (size_t)r * ld;
+                                        if (lval == 0.0f) continue;
+                                        for (c = c0; c < c1; ++c) u_r[c] -= lval * u_b[c];
+                                    }
+                                }
+                            }
+                            if (ctx->par_check_piv_stab)
+                            {
+                                _uint_t b, c;
+                                for (b = b0; b < b1; ++b)
+                                {
+                                    float apiv = fabsf(M[(size_t)b * ld + b]);
+                                    float thr = apiv * 1e5f;
+                                    const float *u_b = M + (size_t)b * ld;
+                                    for (c = c0; c < c1; ++c)
+                                    {
+                                        float av = fabsf(u_b[c]);
+                                        if (!isfinite(av) || av > thr)
+                                        {
+                                            int exp = NICS_OK;
+                                            p->par_sing_row = ctx->row_perm[sn->s0 + b];
+                                            __atomic_compare_exchange_n(&p->par_error, &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    mf_barrier_wait(p, n_act, &my_gen);
+                    if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+
+                    {
+                        _uint_t nrow = F - b1;
+                        _uint_t blk = 4U;
+#if defined(NICS_MF_CAN_AVX512)
+                        if (mf_use_avx512f()) blk = 6U;
+#endif
+                        _uint_t nblk = (nrow + blk - 1U) / blk;
+                        _uint_t r0 = (((_uint_t)tid * nblk) / (_uint_t)n_act) * blk;
+                        _uint_t r1 = (((_uint_t)(tid + 1) * nblk) / (_uint_t)n_act) * blk;
+                        if (r0 > nrow) r0 = nrow;
+                        if (r1 > nrow) r1 = nrow;
+                        if (r0 < r1)
+                        {
+                            mf_sgemm_sub(M + (size_t)b1 * ld + b1, ld,
+                                         M + (size_t)b1 * ld + b0, ld,
+                                         M + (size_t)b0 * ld + b1, ld,
+                                         r0, r1, 0, ncol, b1 - b0);
+                            if (b1 == bs && m > 0 && dst_cb)
+                            {
+                                _uint_t r;
+                                for (r = r0; r < r1; ++r)
+                                    memcpy(dst_cb + (size_t)r * sn->m_ld, M + (size_t)(bs + r) * ld + bs, (size_t)m * sizeof(float));
+                            }
+                        }
+                    }
+                }
+            }
+
+            mf_barrier_wait(p, n_act, &my_gen);
+            if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+            {
+                _uint_t r;
+                if (tid == 0)
+                {
+                    for (r = 0; r < bs; ++r)
+                        memcpy(sn->D32 + (size_t)r * sn->bs_ld, M + (size_t)r * ld, (size_t)bs * sizeof(float));
+                }
+                if (m > 0)
+                {
+                    _uint_t u0 = ((_uint_t)tid * bs) / (_uint_t)n_act;
+                    _uint_t u1 = ((_uint_t)(tid + 1) * bs) / (_uint_t)n_act;
+                    _uint_t l0 = ((_uint_t)tid * m) / (_uint_t)n_act;
+                    _uint_t l1 = ((_uint_t)(tid + 1) * m) / (_uint_t)n_act;
+                    for (r = u0; r < u1; ++r)
+                        memcpy(sn->U32 + (size_t)r * sn->m_ld, M + (size_t)r * ld + bs, (size_t)m * sizeof(float));
+                    for (r = l0; r < l1; ++r)
+                        memcpy(sn->L32 + (size_t)r * sn->bs_ld, M + (size_t)(bs + r) * ld, (size_t)bs * sizeof(float));
+                }
+            }
+            mf_barrier_wait(p, n_act, &my_gen);
+            synced = 1;
+        }
+    }
+    mf32_leave_ftz_daz(old_csr);
+}
+
+int nics_mf32_factor_serial(NicsLUContext *ctx, const _double_t *ax)
+{
+    NicsMFPlan *p = ctx ? (NicsMFPlan *)ctx->mf_plan : NULL;
+    _uint_t i;
+    int rc;
+    unsigned int old_csr;
+    if (!p) return NICS_ERR_NOT_ANALYZED;
+    rc = mf32_ensure_pools(p);
+    if (rc != NICS_OK) return rc;
+    mf32_prepare_dscale(ctx, p, ax);
+    rc = mf32_ensure_worker_bufs(p, 0, p->max_full_cb, p->max_front32_d);
+    if (rc != NICS_OK) return rc;
+
+    p->par_ax = ax;
+    p->par_error = NICS_OK;
+    old_csr = mf32_enter_ftz_daz();
+    for (i = 0; i < p->nsn; ++i)
+    {
+        if (p->sns[i].parent == NICS_EMPTY)
+        {
+            size_t sp_out = 0;
+            rc = mf32_run_subtree(ctx, p, i, 0, ax, 0, &sp_out);
+            if (rc != NICS_OK)
+            {
+                mf32_leave_ftz_daz(old_csr);
+                p->sub_cbs32_valid = 0;
+                p->lazy_cb32_valid = 0;
+                ctx->stat[18] = (double)p->par_sing_row;
+                return rc;
+            }
+        }
+    }
+    mf32_leave_ftz_daz(old_csr);
+    p->sub_cbs_valid = 0;
+    p->lazy_cb_valid = 0;
+    p->sub_cbs32_valid = 0;
+    p->lazy_cb32_valid = 0;
+    ctx->total_factor_flops = (p->total_flops > 0.0) ? p->total_flops : ctx->stat[3];
+    ctx->det_valid = 0;
+    ctx->stat[15] += 1.0;
+    return NICS_OK;
+}
+
+int nics_mf32_factor_parallel(NicsLUContext *ctx, const _double_t *ax, int threads)
+{
+    NicsMFPlan *p = ctx ? (NicsMFPlan *)ctx->mf_plan : NULL;
+    int rc;
+    if (!p) return NICS_ERR_NOT_ANALYZED;
+    rc = mf32_ensure_pools(p);
+    if (rc != NICS_OK) return rc;
+    mf32_prepare_dscale(ctx, p, ax);
+    rc = mf32_ensure_subtree_cbs(p);
+    if (rc != NICS_OK) return rc;
+
+    p->par_partial_mode = 0;
+    p->par_ax = ax;
+    p->par_next_sub = 0;
+    p->par_barrier_cnt = 0;
+    p->par_barrier_gen = 0;
+    p->par_barrier_waiters = 0;
+    p->par_error = NICS_OK;
+    ctx->active_threads = threads;
+
+    nics_parallel_dispatch(ctx, NICS_JOB_MF32_REAL);
+    if (p->par_error != NICS_OK)
+    {
+        p->sub_cbs32_valid = 0;
+        p->lazy_cb32_valid = 0;
+        ctx->stat[18] = (double)p->par_sing_row;
+        return p->par_error;
+    }
+
+    p->sub_cbs_valid = 0;
+    p->lazy_cb_valid = 0;
+    p->sub_cbs32_valid = 1;
+    p->lazy_cb32_valid = 0;
+    ctx->total_factor_flops = (p->total_flops > 0.0) ? p->total_flops : ctx->stat[3];
+    ctx->det_valid = 0;
+    ctx->stat[15] += 1.0;
+    return NICS_OK;
+}
+
+static int mf32_factor_partial_real(
+    NicsLUContext *ctx,
+    const _double_t *ax,
+    int threads,
+    const _uint_t *chg_rows,
+    _uint_t n_chg_rows,
+    const _uint_t *chg_cols,
+    _uint_t n_chg_cols,
+    int *did_partial)
+{
+    NicsMFPlan *p = ctx ? (NicsMFPlan *)ctx->mf_plan : NULL;
+    _uint_t i, nd = 0;
+    double dirty_fl = 0.0, total_fl = 0.0;
+    double dirty_sub_fl = 0.0, total_sub_fl = 0.0;
+    double dirty_sp_fl = 0.0, total_sp_fl = 0.0;
+    int mode = 0, rc, use_t;
+
+    if (did_partial) *did_partial = 0;
+    if (!p || !ctx->row_inv || !ctx->col_to_step) return NICS_OK;
+    if (!p->dirty_sn)
+    {
+        p->dirty_sn = (uint8_t *)calloc((size_t)p->nsn, sizeof(uint8_t));
+        if (!p->dirty_sn) return NICS_OK;
+    }
+    if (!p->dirty_subs)
+    {
+        p->dirty_subs = (_uint_t *)malloc((size_t)p->n_subtrees * sizeof(_uint_t));
+        if (!p->dirty_subs) return NICS_OK;
+    }
+
+    memset(p->dirty_sn, 0, (size_t)p->nsn * sizeof(uint8_t));
+    for (i = 0; i < n_chg_rows; ++i)
+    {
+        _uint_t s = p->r2s[ctx->row_inv[chg_rows[i]]];
+        while (s != NICS_EMPTY && !p->dirty_sn[s]) { p->dirty_sn[s] = 1; s = p->sns[s].parent; }
+    }
+    for (i = 0; i < n_chg_cols; ++i)
+    {
+        _uint_t s = p->r2s[ctx->col_to_step[chg_cols[i]]];
+        while (s != NICS_EMPTY && !p->dirty_sn[s]) { p->dirty_sn[s] = 1; s = p->sns[s].parent; }
+    }
+
+    for (i = 0; i < p->nsn; ++i)
+    {
+        const NicsMFSN *sn = &p->sns[i];
+        double fl = sn->self_flops;
+        total_fl += fl;
+        if (p->dirty_sn[i]) dirty_fl += fl;
+        if (sn->is_spine) { total_sp_fl += fl; if (p->dirty_sn[i]) dirty_sp_fl += fl; }
+        else              { total_sub_fl += fl; if (p->dirty_sn[i]) dirty_sub_fl += fl; }
+    }
+    if (total_fl <= 0.0) return NICS_OK;
+
+    if (dirty_fl < 0.55 * total_fl && (total_sp_fl <= 0.0 || dirty_sp_fl < 0.75 * total_sp_fl))
+    {
+        int pool_ok = 1;
+        if (!p->lazy_spine_pool32)
+        {
+            size_t need = 0, off = 0;
+            const size_t cap = (size_t)32ULL * 1024ULL * 1024ULL; /* 128 MB in floats */
+            void *np = NULL;
+            for (i = 0; i < p->n_spine; ++i)
+            {
+                const NicsMFSN *sn = &p->sns[p->spine_order[i]];
+                if (sn->m > 0) need += (size_t)sn->m * sn->m_ld;
+            }
+            if (need > cap) pool_ok = 0;
+            else if (need > 0)
+            {
+                if (posix_memalign(&np, 64, need * sizeof(float)) != 0) pool_ok = 0;
+                else
+                {
+                    p->lazy_spine_pool32 = (float *)np;
+                    p->lazy_spine_pool32_sz = need;
+                    for (i = 0; i < p->n_spine; ++i)
+                    {
+                        NicsMFSN *sn = &p->sns[p->spine_order[i]];
+                        if (sn->m > 0) { sn->lazy_cb32 = p->lazy_spine_pool32 + off; off += (size_t)sn->m * sn->m_ld; }
+                        else sn->lazy_cb32 = NULL;
+                    }
+                }
+            }
+        }
+        if (pool_ok) mode = (p->lazy_cb32_valid && p->sub_cbs32_valid) ? 2 : 1;
+    }
+    if (mode == 0 && p->sub_cbs32_valid && dirty_fl < 0.80 * total_fl &&
+        (total_sub_fl - dirty_sub_fl) >= 0.15 * total_fl)
+        mode = 3;
+    if (mode == 0) return NICS_OK;
+
+    rc = mf32_ensure_subtree_cbs(p);
+    if (rc != NICS_OK) return rc;
+
+    for (i = 0; i < p->n_subtrees; ++i)
+    {
+        _uint_t s = p->subtrees[i];
+        if (p->dirty_sn[s]) p->dirty_subs[nd++] = s;
+    }
+    p->n_dirty_subs = nd;
+
+    p->par_partial_mode = mode;
+    p->par_ax = ax;
+    p->par_next_sub = 0;
+    p->par_barrier_cnt = 0;
+    p->par_barrier_gen = 0;
+    p->par_barrier_waiters = 0;
+    p->par_error = NICS_OK;
+
+    use_t = (threads > 1 && ctx->threads_created && ctx->pool_size > 1) ? threads : 1;
+    if (use_t > ctx->pool_size) use_t = ctx->pool_size > 0 ? ctx->pool_size : 1;
+    ctx->active_threads = use_t;
+
+    if (use_t > 1) nics_parallel_dispatch(ctx, NICS_JOB_MF32_REAL);
+    else
+    {
+        int old_wa = ctx->workers_active;
+        ctx->workers_active = 1;
+        nics_mf32_worker_entry(ctx, 0);
+        ctx->workers_active = old_wa;
+    }
+    p->par_partial_mode = 0;
+
+    if (p->par_error != NICS_OK)
+    {
+        p->sub_cbs32_valid = 0;
+        p->lazy_cb32_valid = 0;
+        ctx->mf32_active = 0;
+        ctx->mf32_disabled = 1;
+        ctx->stat[18] = (double)p->par_sing_row;
+        if (did_partial) *did_partial = 0;
+        return NICS_OK;
+    }
+
+    p->sub_cbs32_valid = 1;
+    p->lazy_cb32_valid = (mode == 1 || mode == 2) ? 1 : 0;
+    ctx->mf_dirty = 1;
+    ctx->sn_dirty = 0;
+    ctx->det_valid = 0;
+    ctx->cond_buf_valid = 0;
+    ctx->stat[15] += 1.0;
+    if (did_partial) *did_partial = 1;
+    return NICS_OK;
+}
+
+/* ============================================================================
+ * Wave 8A Part 2: FP32 Triangular Solve + FP64 IR / GMRES(6)-IR
+ * ============================================================================ */
+
+#if defined(NICS_MF_CAN_AVX512)
+__attribute__((target("avx512f,fma")))
+static void mf_l21_4row_f32_avx512(
+    const float * __restrict L, _uint_t bld,
+    const float * __restrict ys, _uint_t bs,
+    _uint_t r0, _uint_t r1,
+    const _uint_t * __restrict cols, float * __restrict y,
+    const _int_t * __restrict sp_pos, float * __restrict my_acc)
+{
+    _uint_t i = r0;
+    for (; i + 3U < r1; i += 4U)
+    {
+        const float *l0 = L + (size_t)i * bld;
+        const float *l1 = l0 + bld;
+        const float *l2 = l1 + bld;
+        const float *l3 = l2 + bld;
+        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+        __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+        _uint_t c = 0, c0, c1, c2, c3;
+        float s0, s1, s2, s3;
+        for (; c + 15U < bs; c += 16U)
+        {
+            __m512 yv = _mm512_loadu_ps(ys + c);
+            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(l0 + c), yv, a0);
+            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(l1 + c), yv, a1);
+            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(l2 + c), yv, a2);
+            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(l3 + c), yv, a3);
+        }
+        s0 = _mm512_reduce_add_ps(a0);
+        s1 = _mm512_reduce_add_ps(a1);
+        s2 = _mm512_reduce_add_ps(a2);
+        s3 = _mm512_reduce_add_ps(a3);
+        for (; c < bs; ++c)
+        {
+            float yv = ys[c];
+            s0 += l0[c] * yv; s1 += l1[c] * yv;
+            s2 += l2[c] * yv; s3 += l3[c] * yv;
+        }
+        c0 = cols[i]; c1 = cols[i + 1U]; c2 = cols[i + 2U]; c3 = cols[i + 3U];
+        if (sp_pos)
+        {
+            _int_t p0 = sp_pos[c0], p1 = sp_pos[c1], p2 = sp_pos[c2], p3 = sp_pos[c3];
+            if (p0 >= 0) my_acc[p0] += s0; else y[c0] -= s0;
+            if (p1 >= 0) my_acc[p1] += s1; else y[c1] -= s1;
+            if (p2 >= 0) my_acc[p2] += s2; else y[c2] -= s2;
+            if (p3 >= 0) my_acc[p3] += s3; else y[c3] -= s3;
+        }
+        else
+        {
+            y[c0] -= s0; y[c1] -= s1; y[c2] -= s2; y[c3] -= s3;
+        }
+    }
+    for (; i < r1; ++i)
+    {
+        float sum = mf_dot_ps_avx512(L + (size_t)i * bld, ys, bs);
+        _uint_t col = cols[i];
+        if (sp_pos)
+        {
+            _int_t sp = sp_pos[col];
+            if (sp >= 0) my_acc[sp] += sum;
+            else y[col] -= sum;
+        }
+        else y[col] -= sum;
+    }
+}
+
+__attribute__((target("avx512f,fma")))
+static void mf_u12_4row_sub_f32_avx512(
+    const float * __restrict U, _uint_t uld,
+    const float * __restrict ztmp, _uint_t m,
+    float * __restrict y_s0, _uint_t r0, _uint_t r1)
+{
+    _uint_t r = r0;
+    for (; r + 3U < r1; r += 4U)
+    {
+        const float *u0 = U + (size_t)r * uld;
+        const float *u1 = u0 + uld;
+        const float *u2 = u1 + uld;
+        const float *u3 = u2 + uld;
+        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+        __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+        _uint_t q = 0;
+        float s0v, s1v, s2v, s3v;
+        for (; q + 15U < m; q += 16U)
+        {
+            __m512 yv = _mm512_loadu_ps(ztmp + q);
+            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(u0 + q), yv, a0);
+            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(u1 + q), yv, a1);
+            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(u2 + q), yv, a2);
+            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(u3 + q), yv, a3);
+        }
+        s0v = _mm512_reduce_add_ps(a0);
+        s1v = _mm512_reduce_add_ps(a1);
+        s2v = _mm512_reduce_add_ps(a2);
+        s3v = _mm512_reduce_add_ps(a3);
+        for (; q < m; ++q)
+        {
+            float yv = ztmp[q];
+            s0v += u0[q] * yv; s1v += u1[q] * yv;
+            s2v += u2[q] * yv; s3v += u3[q] * yv;
+        }
+        y_s0[r] -= s0v; y_s0[r + 1U] -= s1v;
+        y_s0[r + 2U] -= s2v; y_s0[r + 3U] -= s3v;
+    }
+    for (; r < r1; ++r)
+        y_s0[r] -= mf_dot_ps_avx512(U + (size_t)r * uld, ztmp, m);
+}
+#endif
+
+static inline void mf_l21_4row_f32(
+    const float * __restrict L, _uint_t bld,
+    const float * __restrict ys, _uint_t bs,
+    _uint_t r0, _uint_t r1,
+    const _uint_t * __restrict cols, float * __restrict y,
+    const _int_t * __restrict sp_pos, float * __restrict my_acc)
+{
+    _uint_t i = r0;
+    if (r0 >= r1) return;
+#if defined(NICS_MF_CAN_AVX512)
+    if (bs >= 16U && mf_use_avx512f())
+    {
+        mf_l21_4row_f32_avx512(L, bld, ys, bs, r0, r1, cols, y, sp_pos, my_acc);
+        return;
+    }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+    if (bs >= 8U)
+    {
+        for (; i + 3U < r1; i += 4U)
+        {
+            const float *l0 = L + (size_t)i * bld;
+            const float *l1 = l0 + bld;
+            const float *l2 = l1 + bld;
+            const float *l3 = l2 + bld;
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            _uint_t c = 0;
+            float t[8];
+            float s0, s1, s2, s3;
+            _uint_t c0, c1, c2, c3;
+            for (; c + 7U < bs; c += 8U)
+            {
+                __m256 yv = _mm256_loadu_ps(ys + c);
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(l0 + c), yv, a0);
+                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(l1 + c), yv, a1);
+                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(l2 + c), yv, a2);
+                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(l3 + c), yv, a3);
+            }
+            _mm256_storeu_ps(t, a0); s0 = ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]));
+            _mm256_storeu_ps(t, a1); s1 = ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]));
+            _mm256_storeu_ps(t, a2); s2 = ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]));
+            _mm256_storeu_ps(t, a3); s3 = ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]));
+            for (; c < bs; ++c)
+            {
+                float yv = ys[c];
+                s0 += l0[c] * yv; s1 += l1[c] * yv;
+                s2 += l2[c] * yv; s3 += l3[c] * yv;
+            }
+            c0 = cols[i]; c1 = cols[i + 1U]; c2 = cols[i + 2U]; c3 = cols[i + 3U];
+            if (sp_pos)
+            {
+                _int_t p0 = sp_pos[c0], p1 = sp_pos[c1], p2 = sp_pos[c2], p3 = sp_pos[c3];
+                if (p0 >= 0) my_acc[p0] += s0; else y[c0] -= s0;
+                if (p1 >= 0) my_acc[p1] += s1; else y[c1] -= s1;
+                if (p2 >= 0) my_acc[p2] += s2; else y[c2] -= s2;
+                if (p3 >= 0) my_acc[p3] += s3; else y[c3] -= s3;
+            }
+            else
+            {
+                y[c0] -= s0; y[c1] -= s1; y[c2] -= s2; y[c3] -= s3;
+            }
+        }
+    }
+#endif
+    for (; i < r1; ++i)
+    {
+        float sum = mf_dot_ps(L + (size_t)i * bld, ys, bs);
+        _uint_t col = cols[i];
+        if (sp_pos)
+        {
+            _int_t sp = sp_pos[col];
+            if (sp >= 0) my_acc[sp] += sum;
+            else y[col] -= sum;
+        }
+        else y[col] -= sum;
+    }
+}
+
+static inline void mf_u12_4row_sub_f32(
+    const float * __restrict U, _uint_t uld,
+    const float * __restrict ztmp, _uint_t m,
+    float * __restrict y_s0, _uint_t r0, _uint_t r1)
+{
+    _uint_t r = r0;
+    if (m == 0 || r0 >= r1) return;
+#if defined(NICS_MF_CAN_AVX512)
+    if (m >= 16U && mf_use_avx512f())
+    {
+        mf_u12_4row_sub_f32_avx512(U, uld, ztmp, m, y_s0, r0, r1);
+        return;
+    }
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+    if (m >= 8U)
+    {
+        for (; r + 3U < r1; r += 4U)
+        {
+            const float *u0 = U + (size_t)r * uld;
+            const float *u1 = u0 + uld;
+            const float *u2 = u1 + uld;
+            const float *u3 = u2 + uld;
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            _uint_t q = 0;
+            float t[8];
+            float s0v, s1v, s2v, s3v;
+            for (; q + 7U < m; q += 8U)
+            {
+                __m256 yv = _mm256_loadu_ps(ztmp + q);
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(u0 + q), yv, a0);
+                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(u1 + q), yv, a1);
+                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(u2 + q), yv, a2);
+                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(u3 + q), yv, a3);
+            }
+            _mm256_storeu_ps(t, a0); s0v = ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]));
+            _mm256_storeu_ps(t, a1); s1v = ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]));
+            _mm256_storeu_ps(t, a2); s2v = ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]));
+            _mm256_storeu_ps(t, a3); s3v = ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]));
+            for (; q < m; ++q)
+            {
+                float yv = ztmp[q];
+                s0v += u0[q] * yv; s1v += u1[q] * yv;
+                s2v += u2[q] * yv; s3v += u3[q] * yv;
+            }
+            y_s0[r] -= s0v; y_s0[r + 1U] -= s1v;
+            y_s0[r + 2U] -= s2v; y_s0[r + 3U] -= s3v;
+        }
+    }
+#endif
+    for (; r < r1; ++r)
+        y_s0[r] -= mf_dot_ps(U + (size_t)r * uld, ztmp, m);
+}
+
+void nics_mf32_solve_worker_entry(NicsLUContext *ctx, int tid)
+{
+    NicsMFPlan *p = (NicsMFPlan *)ctx->mf_plan;
+    int n_act = ctx->active_threads;
+    int my_gen = 0;
+    _uint_t n = p->n, nsp = p->solve_n_sp_rows;
+    float *y = p->solve_y32;
+    const double *b = p->solve_b;
+    double *x = p->solve_x;
+    const float *diag_inv32 = p->diag_inv32;
+    const _int_t *sp_pos = p->solve_spine_pos;
+    float *my_acc = p->solve_acc32[tid];
+    float ztmp_loc[2048];
+    float *ztmp = ztmp_loc;
+    _uint_t zcap = 2048U;
+    _uint_t k, i;
+
+    if (tid >= n_act) return;
+    unsigned int old_csr = mf32_enter_ftz_daz();
+
+    /* 1. Parallel scaled gather y32[k] = (float)(b[row_perm[k]] * dscale_r[k] / mf32_bscale) */
+    {
+        _uint_t k0 = ((_uint_t)tid * n) / (_uint_t)n_act;
+        _uint_t k1 = ((_uint_t)(tid + 1) * n) / (_uint_t)n_act;
+        const _uint_t *rp = ctx->row_perm;
+        double inv_s = 1.0 / p->mf32_bscale;
+        if (p->mf32_has_dscale)
+        {
+            const double *dr = p->mf32_dscale_r;
+            for (k = k0; k < k1; ++k) y[k] = (float)((b[rp[k]] * dr[k]) * inv_s);
+        }
+        else
+        {
+            for (k = k0; k < k1; ++k) y[k] = (float)(b[rp[k]] * inv_s);
+        }
+        if (nsp > 0) memset(my_acc, 0, (size_t)nsp * sizeof(float));
+    }
+    mf_barrier_wait(p, n_act, &my_gen);
+
+    /* 2. Forward L Phase 1: independent subtrees run lock-free in parallel */
+    for (;;)
+    {
+        int idx = __atomic_fetch_add(&p->par_next_sub, 1, __ATOMIC_RELAXED);
+        _uint_t p0, p1, q;
+        if (idx >= (int)p->n_subtrees) break;
+        p0 = p->solve_sub_off[idx];
+        p1 = p->solve_sub_off[idx + 1U];
+        for (q = p0; q < p1; ++q)
+        {
+            const NicsMFSN *sn = &p->sns[p->solve_sub_sns[q]];
+            _uint_t bs = sn->bs, m = sn->m, bld = sn->bs_ld, s0 = sn->s0;
+            const float *D = sn->D32, *L = sn->L32;
+            const _uint_t *cols = sn->cols;
+            _uint_t r, c;
+            if (bs == 1U)
+            {
+                float ys = y[s0];
+                for (i = 0; i < m; ++i)
+                {
+                    _uint_t col = cols[i];
+                    _int_t sp = sp_pos[col];
+                    if (sp >= 0) my_acc[sp] += L[(size_t)i * bld] * ys;
+                    else y[col] -= L[(size_t)i * bld] * ys;
+                }
+                continue;
+            }
+            for (r = 0; r < bs; ++r)
+            {
+                float v = y[s0 + r];
+                const float *dr = D + (size_t)r * bld;
+                for (c = 0; c < r; ++c) v -= dr[c] * y[s0 + c];
+                y[s0 + r] = v;
+            }
+            if (m > 0)
+                mf_l21_4row_f32(L, bld, y + s0, bs, 0, m, cols, y, sp_pos, my_acc);
+        }
+    }
+    mf_barrier_wait(p, n_act, &my_gen);
+
+    /* 3. Reduce per-worker spine accumulators */
+    if (nsp > 0)
+    {
+        _uint_t j0 = ((_uint_t)tid * nsp) / (_uint_t)n_act;
+        _uint_t j1 = ((_uint_t)(tid + 1) * nsp) / (_uint_t)n_act;
+        const _uint_t *sp_rows = p->solve_spine_rows;
+        _uint_t j;
+        int t;
+        for (j = j0; j < j1; ++j)
+        {
+            float s = 0.0f;
+            for (t = 0; t < n_act; ++t) s += p->solve_acc32[t][j];
+            y[sp_rows[j]] -= s;
+        }
+    }
+    mf_barrier_wait(p, n_act, &my_gen);
+
+    /* 4. Forward L Phase 2: spine nodes in postorder */
+    for (i = 0; i < p->n_spine; )
+    {
+        const NicsMFSN *sn = &p->sns[p->spine_order[i]];
+        if (sn->m >= 128U && sn->bs >= 32U)
+        {
+            _uint_t bs = sn->bs, m = sn->m, bld = sn->bs_ld, s0 = sn->s0;
+            const float *D = sn->D32, *L = sn->L32;
+            const _uint_t *cols = sn->cols;
+            if (tid == 0)
+            {
+                _uint_t r;
+                for (r = 0; r < bs; ++r)
+                    y[s0 + r] -= mf_dot_ps(D + (size_t)r * bld, y + s0, r);
+            }
+            mf_barrier_wait(p, n_act, &my_gen);
+            {
+                _uint_t r0 = ((_uint_t)tid * m) / (_uint_t)n_act;
+                _uint_t r1 = ((_uint_t)(tid + 1) * m) / (_uint_t)n_act;
+                mf_l21_4row_f32(L, bld, y + s0, bs, r0, r1, cols, y, NULL, NULL);
+            }
+            mf_barrier_wait(p, n_act, &my_gen);
+            ++i;
+        }
+        else
+        {
+            _uint_t j = i;
+            while (j < p->n_spine)
+            {
+                const NicsMFSN *s2 = &p->sns[p->spine_order[j]];
+                if (s2->m >= 128U && s2->bs >= 32U) break;
+                if (tid == 0)
+                {
+                    _uint_t bs = s2->bs, m = s2->m, bld = s2->bs_ld, s0 = s2->s0;
+                    const float *D = s2->D32, *L = s2->L32;
+                    const _uint_t *cols = s2->cols;
+                    if (bs == 1U)
+                    {
+                        float ys = y[s0];
+                        _uint_t ri;
+                        for (ri = 0; ri < m; ++ri)
+                            y[cols[ri]] -= L[(size_t)ri * bld] * ys;
+                    }
+                    else
+                    {
+                        _uint_t r;
+                        for (r = 0; r < bs; ++r)
+                            y[s0 + r] -= mf_dot_ps(D + (size_t)r * bld, y + s0, r);
+                        if (m > 0)
+                            mf_l21_4row_f32(L, bld, y + s0, bs, 0, m, cols, y, NULL, NULL);
+                    }
+                }
+                ++j;
+            }
+            mf_barrier_wait(p, n_act, &my_gen);
+            i = j;
+        }
+    }
+
+    /* Middle-Woodbury correction in double precision when active */
+    if (nics_inc_mwb_active(ctx))
+    {
+        if (tid == 0 && p->solve_y)
+        {
+            double *yd = p->solve_y;
+            for (k = 0; k < n; ++k) yd[k] = (double)y[k];
+            mf32_leave_ftz_daz(old_csr);
+            nics_inc_mwb_apply_y(ctx, yd);
+            old_csr = mf32_enter_ftz_daz();
+            for (k = 0; k < n; ++k) y[k] = (float)yd[k];
+        }
+        mf_barrier_wait(p, n_act, &my_gen);
+    }
+
+    /* 5. Backward U Phase 1: spine nodes in reverse postorder */
+    for (i = p->n_spine; i > 0; )
+    {
+        const NicsMFSN *sn = &p->sns[p->spine_order[i - 1U]];
+        if (sn->m >= 128U && sn->bs >= 32U)
+        {
+            _uint_t bs = sn->bs, m = sn->m, bld = sn->bs_ld, uld = sn->m_ld, s0 = sn->s0;
+            const float *D = sn->D32, *U = sn->U32;
+            const _uint_t *cols = sn->cols;
+            _uint_t r0, r1;
+            if (m > zcap)
+            {
+                float *nz = (float *)malloc((size_t)m * sizeof(float));
+                if (nz) { if (ztmp != ztmp_loc) free(ztmp); ztmp = nz; zcap = m; }
+            }
+            r0 = ((_uint_t)tid * bs) / (_uint_t)n_act;
+            r1 = ((_uint_t)(tid + 1) * bs) / (_uint_t)n_act;
+            if (m <= zcap)
+            {
+                _uint_t q;
+                for (q = 0; q < m; ++q) ztmp[q] = y[cols[q]];
+                mf_u12_4row_sub_f32(U, uld, ztmp, m, y + s0, r0, r1);
+            }
+            else
+            {
+                _uint_t ru, q;
+                for (ru = r0; ru < r1; ++ru)
+                {
+                    const float *ur = U + (size_t)ru * uld;
+                    float s = 0.0f;
+                    for (q = 0; q < m; ++q) s += ur[q] * y[cols[q]];
+                    y[s0 + ru] -= s;
+                }
+            }
+            mf_barrier_wait(p, n_act, &my_gen);
+            if (tid == 0)
+            {
+                _int_t r;
+                for (r = (_int_t)bs - 1; r >= 0; --r)
+                {
+                    _uint_t ru = (_uint_t)r;
+                    float v = y[s0 + ru] - mf_dot_ps(D + (size_t)ru * bld + ru + 1U, y + s0 + ru + 1U, bs - ru - 1U);
+                    y[s0 + ru] = v * diag_inv32[s0 + ru];
+                }
+            }
+            mf_barrier_wait(p, n_act, &my_gen);
+            --i;
+        }
+        else
+        {
+            _uint_t j = i;
+            while (j > 0)
+            {
+                const NicsMFSN *s2 = &p->sns[p->spine_order[j - 1U]];
+                if (s2->m >= 128U && s2->bs >= 32U) break;
+                if (tid == 0)
+                {
+                    _uint_t bs = s2->bs, m = s2->m, bld = s2->bs_ld, uld = s2->m_ld, s0 = s2->s0;
+                    const float *D = s2->D32, *U = s2->U32;
+                    const _uint_t *cols = s2->cols;
+                    if (bs == 1U)
+                    {
+                        float v = y[s0];
+                        _uint_t q;
+                        for (q = 0; q < m; ++q) v -= U[q] * y[cols[q]];
+                        y[s0] = v * diag_inv32[s0];
+                    }
+                    else
+                    {
+                        if (m > zcap)
+                        {
+                            float *nz = (float *)malloc((size_t)m * sizeof(float));
+                            if (nz) { if (ztmp != ztmp_loc) free(ztmp); ztmp = nz; zcap = m; }
+                        }
+                        if (m > 0 && m <= zcap)
+                        {
+                            _uint_t q;
+                            _int_t r;
+                            for (q = 0; q < m; ++q) ztmp[q] = y[cols[q]];
+                            mf_u12_4row_sub_f32(U, uld, ztmp, m, y + s0, 0, bs);
+                            for (r = (_int_t)bs - 1; r >= 0; --r)
+                            {
+                                _uint_t ru = (_uint_t)r;
+                                float v = y[s0 + ru] - mf_dot_ps(D + (size_t)ru * bld + ru + 1U, y + s0 + ru + 1U, bs - ru - 1U);
+                                y[s0 + ru] = v * diag_inv32[s0 + ru];
+                            }
+                        }
+                        else
+                        {
+                            _int_t r;
+                            for (r = (_int_t)bs - 1; r >= 0; --r)
+                            {
+                                _uint_t ru = (_uint_t)r, q;
+                                float v = y[s0 + ru];
+                                const float *ur = U + (size_t)ru * uld;
+                                for (q = 0; q < m; ++q) v -= ur[q] * y[cols[q]];
+                                v -= mf_dot_ps(D + (size_t)ru * bld + ru + 1U, y + s0 + ru + 1U, bs - ru - 1U);
+                                y[s0 + ru] = v * diag_inv32[s0 + ru];
+                            }
+                        }
+                    }
+                }
+                --j;
+            }
+            mf_barrier_wait(p, n_act, &my_gen);
+            i = j;
+        }
+    }
+
+    /* 6. Backward U Phase 2: independent subtrees run lock-free in parallel */
+    for (;;)
+    {
+        int idx = __atomic_fetch_add(&p->par_error, 1, __ATOMIC_RELAXED);
+        _uint_t p0, p1, q;
+        if (idx >= (int)p->n_subtrees) break;
+        p0 = p->solve_sub_off[idx];
+        p1 = p->solve_sub_off[idx + 1U];
+        for (q = p1; q > p0; --q)
+        {
+            const NicsMFSN *sn = &p->sns[p->solve_sub_sns[q - 1U]];
+            _uint_t bs = sn->bs, m = sn->m, bld = sn->bs_ld, uld = sn->m_ld, s0 = sn->s0;
+            const float *D = sn->D32, *U = sn->U32;
+            const _uint_t *cols = sn->cols;
+            if (bs == 1U)
+            {
+                float v = y[s0];
+                _uint_t j;
+                for (j = 0; j < m; ++j) v -= U[j] * y[cols[j]];
+                y[s0] = v * diag_inv32[s0];
+                continue;
+            }
+            if (m > zcap)
+            {
+                float *nz = (float *)malloc((size_t)m * sizeof(float));
+                if (nz) { if (ztmp != ztmp_loc) free(ztmp); ztmp = nz; zcap = m; }
+            }
+            if (m > 0 && m <= zcap)
+            {
+                _uint_t j;
+                _int_t r;
+                for (j = 0; j < m; ++j) ztmp[j] = y[cols[j]];
+                mf_u12_4row_sub_f32(U, uld, ztmp, m, y + s0, 0, bs);
+                for (r = (_int_t)bs - 1; r >= 0; --r)
+                {
+                    _uint_t ru = (_uint_t)r;
+                    float v = y[s0 + ru] - mf_dot_ps(D + (size_t)ru * bld + ru + 1U, y + s0 + ru + 1U, bs - ru - 1U);
+                    y[s0 + ru] = v * diag_inv32[s0 + ru];
+                }
+            }
+            else
+            {
+                _int_t r;
+                for (r = (_int_t)bs - 1; r >= 0; --r)
+                {
+                    _uint_t ru = (_uint_t)r, j;
+                    float v = y[s0 + ru];
+                    const float *ur = U + (size_t)ru * uld;
+                    for (j = 0; j < m; ++j) v -= ur[j] * y[cols[j]];
+                    v -= mf_dot_ps(D + (size_t)ru * bld + ru + 1U, y + s0 + ru + 1U, bs - ru - 1U);
+                    y[s0 + ru] = v * diag_inv32[s0 + ru];
+                }
+            }
+        }
+    }
+    if (ztmp != ztmp_loc) free(ztmp);
+    mf_barrier_wait(p, n_act, &my_gen);
+
+    /* 7. Parallel rescaled scatter x[col_perm[k]] = (double)y32[k] * mf32_bscale * dscale_c[k] */
+    {
+        _uint_t k0 = ((_uint_t)tid * n) / (_uint_t)n_act;
+        _uint_t k1 = ((_uint_t)(tid + 1) * n) / (_uint_t)n_act;
+        const _uint_t *cp = ctx->col_perm;
+        double s = p->mf32_bscale;
+        if (p->mf32_has_dscale)
+        {
+            const double *dc = p->mf32_dscale_c;
+            for (k = k0; k < k1; ++k) x[cp[k]] = (double)y[k] * (s * dc[k]);
+        }
+        else
+        {
+            for (k = k0; k < k1; ++k) x[cp[k]] = (double)y[k] * s;
+        }
+    }
+    mf32_leave_ftz_daz(old_csr);
+}
+
+int nics_mf32_solve_raw(NicsLUContext *ctx, const double *b, double *x, int trans)
+{
+    NicsMFPlan *p = ctx ? (NicsMFPlan *)ctx->mf_plan : NULL;
+    _uint_t n = ctx ? ctx->n : 0, k, s;
+    double bmax = 0.0, inv_s;
+    float *y;
+    const float *diag_inv32;
+    unsigned int old_csr;
+
+    if (!p || !p->lu_pool32 || !p->diag_inv32 || !p->solve_y32)
+        return NICS_ERR_NOT_FACTORIZED;
+    if (n == 0) return NICS_OK;
+
+    if (p->mf32_has_dscale)
+    {
+        if (!trans)
+        {
+            const _uint_t *rp = ctx->row_perm;
+            const double *dr = p->mf32_dscale_r;
+            for (k = 0; k < n; ++k)
+            {
+                double av = fabs(b[rp[k]] * dr[k]);
+                if (!isfinite(av)) return NICS_ERR_ABNORMAL_VAL;
+                if (av > bmax) bmax = av;
+            }
+        }
+        else
+        {
+            const _uint_t *cp = ctx->col_perm;
+            const double *dc = p->mf32_dscale_c;
+            for (k = 0; k < n; ++k)
+            {
+                double av = fabs(b[cp[k]] * dc[k]);
+                if (!isfinite(av)) return NICS_ERR_ABNORMAL_VAL;
+                if (av > bmax) bmax = av;
+            }
+        }
+    }
+    else
+    {
+        for (k = 0; k < n; ++k)
+        {
+            double av = fabs(b[k]);
+            if (!isfinite(av)) return NICS_ERR_ABNORMAL_VAL;
+            if (av > bmax) bmax = av;
+        }
+    }
+    if (bmax == 0.0)
+    {
+        memset(x, 0, (size_t)n * sizeof(double));
+        return NICS_OK;
+    }
+    p->mf32_bscale = bmax;
+    inv_s = 1.0 / bmax;
+
+    /* Parallel hybrid FP32 solve for large MF matrices */
+    if (!trans && p->lu_pool_sz >= 2000000ULL &&
+        ctx->threads_created && ctx->pool_size > 1 && p->n_subtrees >= 2)
+    {
+        int nt = ctx->pool_size;
+        if (nt > 256) nt = 256;
+        if (mf_build_solve_plan(p, nt) == NICS_OK && p->solve_ready == 1)
+        {
+            int t, ok = 1;
+            _uint_t nsp = p->solve_n_sp_rows;
+            for (t = 0; t < nt; ++t)
+            {
+                if (!p->solve_acc32[t])
+                {
+                    p->solve_acc32[t] = (float *)calloc((nsp ? (size_t)nsp : 1U), sizeof(float));
+                    if (!p->solve_acc32[t]) { ok = 0; break; }
+                }
+            }
+            if (ok)
+            {
+                p->solve_b = b;
+                p->solve_x = x;
+                p->par_next_sub = 0;
+                p->par_error = 0;
+                p->par_barrier_cnt = 0;
+                p->par_barrier_gen = 0;
+                p->par_barrier_waiters = 0;
+                ctx->active_threads = nt;
+                nics_parallel_dispatch(ctx, NICS_JOB_MF32_SOLVE);
+                return NICS_OK;
+            }
+        }
+    }
+
+    y = p->solve_y32;
+    diag_inv32 = p->diag_inv32;
+    old_csr = mf32_enter_ftz_daz();
+
+    if (!trans)
+    {
+        float ztmp_loc[2048];
+        float *ztmp = ztmp_loc;
+        _uint_t zcap = 2048U;
+        if (p->mf32_has_dscale)
+        {
+            const _uint_t *rp = ctx->row_perm;
+            const double *dr = p->mf32_dscale_r;
+            for (k = 0; k < n; ++k) y[k] = (float)((b[rp[k]] * dr[k]) * inv_s);
+        }
+        else
+        {
+            for (k = 0; k < n; ++k) y[k] = (float)(b[ctx->row_perm[k]] * inv_s);
+        }
+        for (s = 0; s < p->nsn; ++s)
+        {
+            const NicsMFSN *sn = &p->sns[s];
+            _uint_t bs = sn->bs, m = sn->m, bld = sn->bs_ld, s0 = sn->s0;
+            const float *D = sn->D32, *L = sn->L32;
+            const _uint_t *cols = sn->cols;
+            _uint_t r, c, i;
+            if (bs == 1U)
+            {
+                float ys = y[s0];
+                for (i = 0; i < m; ++i)
+                    y[cols[i]] -= L[(size_t)i * bld] * ys;
+                continue;
+            }
+            for (r = 0; r < bs; ++r)
+            {
+                const float *dr = D + (size_t)r * bld;
+                if (r >= 16U)
+                    y[s0 + r] -= mf_dot_ps(dr, y + s0, r);
+                else
+                {
+                    float v = y[s0 + r];
+                    for (c = 0; c < r; ++c) v -= dr[c] * y[s0 + c];
+                    y[s0 + r] = v;
+                }
+            }
+            if (m > 0)
+                mf_l21_4row_f32(L, bld, y + s0, bs, 0, m, cols, y, NULL, NULL);
+        }
+        if (nics_inc_mwb_active(ctx) && p->solve_y)
+        {
+            double *yd = p->solve_y;
+            for (k = 0; k < n; ++k) yd[k] = (double)y[k];
+            mf32_leave_ftz_daz(old_csr);
+            nics_inc_mwb_apply_y(ctx, yd);
+            old_csr = mf32_enter_ftz_daz();
+            for (k = 0; k < n; ++k) y[k] = (float)yd[k];
+        }
+        for (s = p->nsn; s > 0; --s)
+        {
+            const NicsMFSN *sn = &p->sns[s - 1U];
+            _uint_t bs = sn->bs, m = sn->m, bld = sn->bs_ld, uld = sn->m_ld, s0 = sn->s0;
+            const float *D = sn->D32, *U = sn->U32;
+            const _uint_t *cols = sn->cols;
+            _int_t r;
+            if (bs == 1U)
+            {
+                float v = y[s0];
+                _uint_t i;
+                for (i = 0; i < m; ++i) v -= U[i] * y[cols[i]];
+                y[s0] = v * diag_inv32[s0];
+                continue;
+            }
+            if (m > 0)
+            {
+                if (m > zcap)
+                {
+                    float *nz = (float *)malloc((size_t)m * sizeof(float));
+                    if (nz) { if (ztmp != ztmp_loc) free(ztmp); ztmp = nz; zcap = m; }
+                }
+                if (m <= zcap)
+                {
+                    _uint_t i;
+                    for (i = 0; i < m; ++i) ztmp[i] = y[cols[i]];
+                    mf_u12_4row_sub_f32(U, uld, ztmp, m, y + s0, 0, bs);
+                    for (r = (_int_t)bs - 1; r >= 0; --r)
+                    {
+                        _uint_t ru = (_uint_t)r;
+                        float v = y[s0 + ru] - mf_dot_ps(D + (size_t)ru * bld + ru + 1U, y + s0 + ru + 1U, bs - ru - 1U);
+                        y[s0 + ru] = v * diag_inv32[s0 + ru];
+                    }
+                    continue;
+                }
+            }
+            for (r = (_int_t)bs - 1; r >= 0; --r)
+            {
+                _uint_t ru = (_uint_t)r, c, i;
+                float v = y[s0 + ru];
+                const float *dr = D + (size_t)ru * bld;
+                if (m > 0)
+                {
+                    const float *ur = U + (size_t)ru * uld;
+                    for (i = 0; i < m; ++i) v -= ur[i] * y[cols[i]];
+                }
+                for (c = ru + 1U; c < bs; ++c) v -= dr[c] * y[s0 + c];
+                y[s0 + ru] = v * diag_inv32[s0 + ru];
+            }
+        }
+        if (ztmp != ztmp_loc) free(ztmp);
+        if (p->mf32_has_dscale)
+        {
+            const _uint_t *cp = ctx->col_perm;
+            const double *dc = p->mf32_dscale_c;
+            for (k = 0; k < n; ++k) x[cp[k]] = (double)y[k] * (bmax * dc[k]);
+        }
+        else
+        {
+            for (k = 0; k < n; ++k) x[ctx->col_perm[k]] = (double)y[k] * bmax;
+        }
+    }
+    else
+    {
+        /* U^T y = b, L^T z = y */
+        if (p->mf32_has_dscale)
+        {
+            const _uint_t *cp = ctx->col_perm;
+            const double *dc = p->mf32_dscale_c;
+            for (k = 0; k < n; ++k) y[k] = (float)(b[cp[k]] * (dc[k] * inv_s));
+        }
+        else
+        {
+            for (k = 0; k < n; ++k) y[k] = (float)(b[ctx->col_perm[k]] * inv_s);
+        }
+        for (s = 0; s < p->nsn; ++s)
+        {
+            const NicsMFSN *sn = &p->sns[s];
+            _uint_t bs = sn->bs, m = sn->m, bld = sn->bs_ld, uld = sn->m_ld, s0 = sn->s0;
+            const float *D = sn->D32, *U = sn->U32;
+            const _uint_t *cols = sn->cols;
+            _uint_t r, c, i;
+            for (r = 0; r < bs; ++r)
+            {
+                float yr = y[s0 + r] * diag_inv32[s0 + r];
+                y[s0 + r] = yr;
+                for (c = r + 1U; c < bs; ++c)
+                    y[s0 + c] -= D[(size_t)r * bld + c] * yr;
+                if (m > 0)
+                {
+                    const float *ur = U + (size_t)r * uld;
+                    for (i = 0; i < m; ++i) y[cols[i]] -= ur[i] * yr;
+                }
+            }
+        }
+        for (s = p->nsn; s > 0; --s)
+        {
+            const NicsMFSN *sn = &p->sns[s - 1U];
+            _uint_t bs = sn->bs, m = sn->m, bld = sn->bs_ld, s0 = sn->s0;
+            const float *D = sn->D32, *L = sn->L32;
+            const _uint_t *cols = sn->cols;
+            _int_t r;
+            if (m > 0)
+            {
+                _uint_t i, c;
+                for (i = 0; i < m; ++i)
+                {
+                    float yc = y[cols[i]];
+                    const float *lr = L + (size_t)i * bld;
+                    for (c = 0; c < bs; ++c) y[s0 + c] -= lr[c] * yc;
+                }
+            }
+            for (r = (_int_t)bs - 1; r >= 0; --r)
+            {
+                float yr = y[s0 + (_uint_t)r];
+                _int_t c;
+                for (c = r - 1; c >= 0; --c)
+                    y[s0 + (_uint_t)c] -= D[(size_t)r * bld + (_uint_t)c] * yr;
+            }
+        }
+        if (p->mf32_has_dscale)
+        {
+            const _uint_t *rp = ctx->row_perm;
+            const double *dr = p->mf32_dscale_r;
+            for (k = 0; k < n; ++k) x[rp[k]] = (double)y[k] * (bmax * dr[k]);
+        }
+        else
+        {
+            for (k = 0; k < n; ++k) x[ctx->row_perm[k]] = (double)y[k] * bmax;
+        }
+    }
+    mf32_leave_ftz_daz(old_csr);
+    return NICS_OK;
+}
+
+static void mf32_vec_norms(const double *v, _uint_t n, double *out_l2, double *out_linf)
+{
+    double vmax = 0.0, s2 = 0.0;
+    _uint_t i;
+    for (i = 0; i < n; ++i)
+    {
+        double av = fabs(v[i]);
+        if (!isfinite(av)) { *out_l2 = av; *out_linf = av; return; }
+        if (av > vmax) vmax = av;
+    }
+    if (vmax == 0.0) { *out_l2 = 0.0; *out_linf = 0.0; return; }
+    for (i = 0; i < n; ++i)
+    {
+        double t = v[i] / vmax;
+        s2 += t * t;
+    }
+    *out_linf = vmax;
+    *out_l2 = vmax * sqrt(s2);
+}
+
+static inline int mf32_ir_converged(double r2, double r_inf, double b2, double b_inf)
+{
+    return isfinite(r2) && isfinite(r_inf) && (r2 / b2) < 1e-10 && (r_inf / b_inf) < 1e-9;
+}
+
+static void mf32_compute_res(
+    const NicsLUContext *ctx,
+    const double *ax64,
+    const double *b_in,
+    const double *x,
+    double *r,
+    double *out_r2,
+    double *out_rinf)
+{
+    _uint_t n = ctx->n, i;
+    const _uint_t *ap = ctx->a_ap;
+    const _uint_t *ai = ctx->a_ai;
+    if (!nics_inc_mwb_active(ctx))
+    {
+        double s2 = 0.0, rmax = 0.0;
+        for (i = 0; i < n; ++i)
+        {
+            double s = b_in[i], av;
+            size_t p0 = ap[i], p1 = ap[i + 1U], pt;
+            for (pt = p0; pt < p1; ++pt) s -= ax64[pt] * x[ai[pt]];
+            r[i] = s;
+            av = fabs(s);
+            s2 += s * s;
+            if (av > rmax) rmax = av;
+        }
+        if (!isfinite(s2) || !isfinite(rmax) ||
+            (rmax > 0.0 && (s2 == 0.0 || s2 > 1e200 || s2 < 1e-200)))
+            mf32_vec_norms(r, n, out_r2, out_rinf);
+        else
+        {
+            *out_rinf = rmax;
+            *out_r2 = sqrt(s2);
+        }
+        return;
+    }
+    for (i = 0; i < n; ++i)
+    {
+        double s = b_in[i];
+        size_t p0 = ap[i], p1 = ap[i + 1U], pt;
+        for (pt = p0; pt < p1; ++pt) s -= ax64[pt] * x[ai[pt]];
+        r[i] = s;
+    }
+    nics_inc_mwb_sub_ax(ctx, x, r);
+    mf32_vec_norms(r, n, out_r2, out_rinf);
+}
+
+static int mf32_fallback_fp64_solve(NicsLUContext *ctx, const double *ax64, const double *b_in, double *x)
+{
+    int rc;
+    ctx->mf32_disabled = 1;
+    ctx->mf32_active = 0;
+    if (nics_inc_mwb_active(ctx))
+    {
+        rc = nics_inc_materialize_if_wb(ctx);
+    }
+    else
+    {
+        int use_t = (ctx->active_threads > 1 && ctx->threads_created && ctx->pool_size > 1) ? ctx->active_threads : 1;
+        if (use_t > ctx->pool_size && ctx->pool_size > 0) use_t = ctx->pool_size;
+        if (use_t > 1)
+            rc = nics_mf_factor_parallel(ctx, ax64, use_t);
+        else
+        {
+            ctx->active_threads = 1;
+            rc = nics_mf_factor_serial(ctx, ax64);
+        }
+        if (rc == NICS_OK)
+        {
+            ctx->mf_dirty = 1;
+            ctx->sn_dirty = 0;
+            ctx->det_valid = 0;
+            ctx->cond_buf_valid = 0;
+        }
+    }
+    if (rc != NICS_OK) return rc;
+    return nics_mf_solve_real(ctx, b_in, x, 0);
+}
+
+int nics_mf32_solve_and_refine(
+    NicsLUContext *ctx,
+    const double *ax64,
+    const double *b,
+    double *x,
+    int allow_fallback,
+    int max_steps_override)
+{
+    NicsMFPlan *p = ctx ? (NicsMFPlan *)ctx->mf_plan : NULL;
+    _uint_t n = ctx ? ctx->n : 0, i;
+    const double *b_in = b;
+    double *r, *dx;
+    double b2 = 0.0, b_inf = 0.0, r2 = 0.0, r_inf = 0.0, rel = 1e300;
+    int max_steps, iter_done = 0, rc;
+
+    if (!p || !ax64 || !b || !x) return NICS_ERR_ARGUMENT;
+    if (n == 0) return NICS_OK;
+
+    if (p->ir_cap_n < n)
+    {
+        free(p->ir_r); p->ir_r = NULL;
+        free(p->ir_dx); p->ir_dx = NULL;
+        free(p->ir_b_save); p->ir_b_save = NULL;
+        p->ir_cap_n = 0;
+        p->ir_r = (double *)malloc((size_t)n * sizeof(double));
+        p->ir_dx = (double *)malloc((size_t)n * sizeof(double));
+        p->ir_b_save = (double *)malloc((size_t)n * sizeof(double));
+        if (!p->ir_r || !p->ir_dx || !p->ir_b_save)
+        {
+            free(p->ir_r); p->ir_r = NULL;
+            free(p->ir_dx); p->ir_dx = NULL;
+            free(p->ir_b_save); p->ir_b_save = NULL;
+            return NICS_ERR_OOM;
+        }
+        p->ir_cap_n = n;
+    }
+    r = p->ir_r;
+    dx = p->ir_dx;
+    if (b == x)
+    {
+        memcpy(p->ir_b_save, b, (size_t)n * sizeof(double));
+        b_in = p->ir_b_save;
+    }
+
+    {
+        double bs2 = 0.0, bmx = 0.0;
+        for (i = 0; i < n; ++i)
+        {
+            double v = b_in[i], av = fabs(v);
+            bs2 += v * v;
+            if (av > bmx) bmx = av;
+        }
+        if (!isfinite(bs2) || !isfinite(bmx) ||
+            (bmx > 0.0 && (bs2 == 0.0 || bs2 > 1e200 || bs2 < 1e-200)))
+            mf32_vec_norms(b_in, n, &b2, &b_inf);
+        else
+        {
+            b_inf = bmx;
+            b2 = sqrt(bs2);
+        }
+    }
+    if (!isfinite(b2) || !isfinite(b_inf)) return NICS_ERR_ABNORMAL_VAL;
+    if (b2 == 0.0 || b_inf == 0.0)
+    {
+        memset(x, 0, (size_t)n * sizeof(double));
+        return NICS_OK;
+    }
+
+    max_steps = (max_steps_override > 0) ? max_steps_override : 6;
+
+    /* Initial FP32 solve */
+    rc = nics_mf32_solve_raw(ctx, b_in, x, 0);
+    if (rc != NICS_OK)
+        return allow_fallback ? mf32_fallback_fp64_solve(ctx, ax64, b_in, x) : rc;
+
+    mf32_compute_res(ctx, ax64, b_in, x, r, &r2, &r_inf);
+    if (mf32_ir_converged(r2, r_inf, b2, b_inf)) return NICS_OK;
+    rel = (isfinite(r2) && isfinite(r_inf)) ? (r2 / b2) : 1e300;
+
+    /* Plain FP64 IR (up to min(2, max_steps) steps when initial residual is reasonable) */
+    if (isfinite(rel) && rel < 0.05)
+    {
+        int ir_cap = (max_steps < 2) ? max_steps : 2;
+        int it;
+        for (it = 0; it < ir_cap; ++it)
+        {
+            double prev_rel = rel, rel_new;
+            rc = nics_mf32_solve_raw(ctx, r, dx, 0);
+            if (rc != NICS_OK) break;
+            for (i = 0; i < n; ++i) x[i] += dx[i];
+            iter_done++;
+            mf32_compute_res(ctx, ax64, b_in, x, r, &r2, &r_inf);
+            if (mf32_ir_converged(r2, r_inf, b2, b_inf)) return NICS_OK;
+            rel_new = (isfinite(r2) && isfinite(r_inf)) ? (r2 / b2) : 1e300;
+            if (!isfinite(rel_new) || rel_new >= prev_rel)
+            {
+                for (i = 0; i < n; ++i) x[i] -= dx[i];
+                mf32_compute_res(ctx, ax64, b_in, x, r, &r2, &r_inf);
+                rel = (isfinite(r2) && isfinite(r_inf)) ? (r2 / b2) : 1e300;
+                break;
+            }
+            rel = rel_new;
+            if (rel_new >= 0.08 * prev_rel) break;
+        }
+    }
+
+    /* Escalate to right-preconditioned GMRES(m), m <= 6 */
+    if (isfinite(rel) && !mf32_ir_converged(r2, r_inf, b2, b_inf) && r2 > 0.0 && iter_done < max_steps)
+    {
+        int m = max_steps - iter_done;
+        if (m > 6) m = 6;
+        if (p->ir_gmres_cap_n < n)
+        {
+            free(p->ir_gmres_v); p->ir_gmres_v = NULL;
+            free(p->ir_gmres_z); p->ir_gmres_z = NULL;
+            free(p->ir_gmres_w); p->ir_gmres_w = NULL;
+            p->ir_gmres_cap_n = 0;
+            p->ir_gmres_v = (double *)malloc((size_t)7U * (size_t)n * sizeof(double));
+            p->ir_gmres_z = (double *)malloc((size_t)6U * (size_t)n * sizeof(double));
+            p->ir_gmres_w = (double *)malloc((size_t)n * sizeof(double));
+            if (!p->ir_gmres_v || !p->ir_gmres_z || !p->ir_gmres_w)
+            {
+                free(p->ir_gmres_v); p->ir_gmres_v = NULL;
+                free(p->ir_gmres_z); p->ir_gmres_z = NULL;
+                free(p->ir_gmres_w); p->ir_gmres_w = NULL;
+                return allow_fallback ? mf32_fallback_fp64_solve(ctx, ax64, b_in, x) : NICS_ERR_OOM;
+            }
+            p->ir_gmres_cap_n = n;
+        }
+        {
+            double *V = p->ir_gmres_v;
+            double *Z = p->ir_gmres_z;
+            double *w = p->ir_gmres_w;
+            double H[7][6];
+            double cs[6], sn[6], g[7], gy[6];
+            const _uint_t *ap = ctx->a_ap;
+            const _uint_t *ai = ctx->a_ai;
+            double inv_r2 = 1.0 / r2;
+            int j, k, pass, k_done = 0, bs_ok = 1;
+
+            memset(H, 0, sizeof(H));
+            memset(cs, 0, sizeof(cs));
+            memset(sn, 0, sizeof(sn));
+            memset(g, 0, sizeof(g));
+            memset(gy, 0, sizeof(gy));
+            for (i = 0; i < n; ++i) V[i] = r[i] * inv_r2;
+            g[0] = r2;
+
+            for (j = 0; j < m; ++j)
+            {
+                double *vj = V + (size_t)j * (size_t)n;
+                double *zj = Z + (size_t)j * (size_t)n;
+                double *vj1 = V + (size_t)(j + 1) * (size_t)n;
+                double h_next = 0.0, w_inf = 0.0, den, t;
+
+                rc = nics_mf32_solve_raw(ctx, vj, zj, 0);
+                if (rc != NICS_OK) break;
+
+                for (i = 0; i < n; ++i)
+                {
+                    double s = 0.0;
+                    size_t p0 = ap[i], p1 = ap[i + 1U], pt;
+                    for (pt = p0; pt < p1; ++pt) s += ax64[pt] * zj[ai[pt]];
+                    w[i] = s;
+                }
+                nics_inc_mwb_add_ax(ctx, zj, w);
+
+                for (pass = 0; pass < 2; ++pass)
+                {
+                    for (k = 0; k <= j; ++k)
+                    {
+                        const double *vk = V + (size_t)k * (size_t)n;
+                        double h = mf_dot_pd(vk, w, n);
+                        H[k][j] += h;
+                        for (i = 0; i < n; ++i) w[i] -= h * vk[i];
+                    }
+                }
+                mf32_vec_norms(w, n, &h_next, &w_inf);
+                H[j + 1][j] = h_next;
+                if (h_next > 0.0 && isfinite(h_next))
+                {
+                    double inv_h = 1.0 / h_next;
+                    for (i = 0; i < n; ++i) vj1[i] = w[i] * inv_h;
+                }
+                for (k = 0; k < j; ++k)
+                {
+                    t = cs[k] * H[k][j] + sn[k] * H[k + 1][j];
+                    H[k + 1][j] = -sn[k] * H[k][j] + cs[k] * H[k + 1][j];
+                    H[k][j] = t;
+                }
+                den = hypot(H[j][j], H[j + 1][j]);
+                if (den == 0.0) { cs[j] = 1.0; sn[j] = 0.0; }
+                else { cs[j] = H[j][j] / den; sn[j] = H[j + 1][j] / den; }
+                H[j][j] = cs[j] * H[j][j] + sn[j] * H[j + 1][j];
+                H[j + 1][j] = 0.0;
+                t = cs[j] * g[j] + sn[j] * g[j + 1];
+                g[j + 1] = -sn[j] * g[j] + cs[j] * g[j + 1];
+                g[j] = t;
+                k_done = j + 1;
+                if (!isfinite(h_next) || h_next == 0.0 || fabs(g[j + 1]) / b2 < 1e-10)
+                    break;
+            }
+
+            if (k_done > 0)
+            {
+                for (j = k_done - 1; j >= 0; --j)
+                {
+                    double s = g[j];
+                    for (k = j + 1; k < k_done; ++k) s -= H[j][k] * gy[k];
+                    if (fabs(H[j][j]) <= 1e-300 || !isfinite(s)) { bs_ok = 0; break; }
+                    gy[j] = s / H[j][j];
+                }
+                if (bs_ok)
+                {
+                    for (k = 0; k < k_done; ++k)
+                    {
+                        const double *zk = Z + (size_t)k * (size_t)n;
+                        double yk = gy[k];
+                        for (i = 0; i < n; ++i) x[i] += yk * zk[i];
+                    }
+                    mf32_compute_res(ctx, ax64, b_in, x, r, &r2, &r_inf);
+                }
+            }
+        }
+    }
+
+    if (mf32_ir_converged(r2, r_inf, b2, b_inf))
+        return NICS_OK;
+
+    if (allow_fallback)
+        return mf32_fallback_fp64_solve(ctx, ax64, b_in, x);
+
+    return NICS_ERR_NUM_SINGULAR;
+}
+
+int nics_mf32_verify_probe(NicsLUContext *ctx, const double *csr_ax)
+{
+    _uint_t n, i;
+    double *x_t, *b_t, *x_out;
+    int max_st, rc;
+    if (!ctx || !csr_ax) return NICS_ERR_ARGUMENT;
+    n = ctx->n;
+    if (n == 0) return NICS_OK;
+
+    x_t = (double *)malloc((size_t)n * sizeof(double));
+    b_t = (double *)malloc((size_t)n * sizeof(double));
+    x_out = (double *)malloc((size_t)n * sizeof(double));
+    if (!x_t || !b_t || !x_out)
+    {
+        free(x_t); free(b_t); free(x_out);
+        return NICS_ERR_OOM;
+    }
+
+    for (i = 0; i < n; ++i)
+        x_t[i] = 1.0 + 0.01 * (double)((int)(i % 17U) - 8);
+    for (i = 0; i < n; ++i)
+    {
+        double s = 0.0;
+        size_t p0 = ctx->a_ap[i], p1 = ctx->a_ap[i + 1U], pt;
+        for (pt = p0; pt < p1; ++pt) s += csr_ax[pt] * x_t[ctx->a_ai[pt]];
+        b_t[i] = s;
+    }
+
+    max_st = (ctx->stat[4] > 0.0 && (ctx->stat[3] / ctx->stat[4]) >= 450.0) ? 4 : 2;
+    rc = nics_mf32_solve_and_refine(ctx, csr_ax, b_t, x_out, 0, max_st);
+    free(x_t);
+    free(b_t);
+    free(x_out);
+    return rc;
+}
+
+int nics_mf32_materialize_fp64(NicsLUContext *ctx)
+{
+    const double *ax64;
+    int rc;
+    if (!ctx || !ctx->mf32_active) return NICS_OK;
+    if (nics_inc_mwb_active(ctx))
+    {
+        int saved_dis = ctx->mf32_disabled;
+        ctx->mf32_disabled = 1;
+        ctx->mf32_active = 0;
+        rc = nics_inc_materialize_if_wb(ctx);
+        ctx->mf32_disabled = saved_dis;
+        return rc;
+    }
+    ax64 = nics_inc_get_base_ax(ctx);
+    if (!ax64) return NICS_OK;
+    if (ctx->active_threads > 1 && ctx->threads_created && ctx->pool_size > 1)
+    {
+        int use_t = ctx->active_threads;
+        if (use_t > ctx->pool_size) use_t = ctx->pool_size;
+        rc = nics_mf_factor_parallel(ctx, ax64, use_t);
+    }
+    else
+    {
+        ctx->active_threads = 1;
+        rc = nics_mf_factor_serial(ctx, ax64);
+    }
+    if (rc == NICS_OK)
+    {
+        ctx->mf32_active = 0;
+        ctx->mf_dirty = 1;
+        ctx->sn_dirty = 0;
+        ctx->det_valid = 0;
+        ctx->cond_buf_valid = 0;
+    }
+    return rc;
 }

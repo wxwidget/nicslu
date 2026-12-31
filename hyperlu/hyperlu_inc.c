@@ -81,8 +81,11 @@ typedef struct NicsIncState
     int        mwb_v_map[INC_MWB_MAX_K];
     int        mwb_ent_ui[INC_MWB_MAX_NNZ];
     int        mwb_ent_vj[INC_MWB_MAX_NNZ];
+    _uint_t    mwb_ent_orig_r[INC_MWB_MAX_NNZ];
+    _uint_t    mwb_ent_orig_c[INC_MWB_MAX_NNZ];
     size_t     mwb_ent_pos[INC_MWB_MAX_NNZ];
     double     mwb_ent_dv[INC_MWB_MAX_NNZ];
+    double     mwb_ent_dv_scaled[INC_MWB_MAX_NNZ];
     double    *mwb_C;       /* INC_MWB_MAX_K * INC_MWB_MAX_K */
     int        mwb_piv[INC_MWB_MAX_K];
     double    *mwb_tmp1;    /* INC_MWB_MAX_K */
@@ -297,6 +300,36 @@ int nics_inc_mwb_active(const NicsLUContext *ctx)
     if (!ctx || !ctx->inc_state) return 0;
     inc = (const NicsIncState *)ctx->inc_state;
     return inc->mwb_active;
+}
+
+const _double_t *nics_inc_get_base_ax(const NicsLUContext *ctx)
+{
+    const NicsIncState *inc;
+    if (!ctx || !ctx->inc_state) return NULL;
+    inc = (const NicsIncState *)ctx->inc_state;
+    return inc->base_valid ? inc->base_ax : NULL;
+}
+
+void nics_inc_mwb_sub_ax(const NicsLUContext *ctx, const double *x, double *r)
+{
+    const NicsIncState *inc;
+    int i;
+    if (!ctx || !ctx->inc_state) return;
+    inc = (const NicsIncState *)ctx->inc_state;
+    if (!inc->mwb_active) return;
+    for (i = 0; i < inc->mwb_nnz; ++i)
+        r[inc->mwb_ent_orig_r[i]] -= inc->mwb_ent_dv[i] * x[inc->mwb_ent_orig_c[i]];
+}
+
+void nics_inc_mwb_add_ax(const NicsLUContext *ctx, const double *x, double *y)
+{
+    const NicsIncState *inc;
+    int i;
+    if (!ctx || !ctx->inc_state) return;
+    inc = (const NicsIncState *)ctx->inc_state;
+    if (!inc->mwb_active) return;
+    for (i = 0; i < inc->mwb_nnz; ++i)
+        y[inc->mwb_ent_orig_r[i]] += inc->mwb_ent_dv[i] * x[inc->mwb_ent_orig_c[i]];
 }
 
 /* ============================================================================
@@ -1158,6 +1191,8 @@ static int mwb_try_update(
 {
     _uint_t u_steps[INC_MWB_MAX_K];
     _uint_t v_steps[INC_MWB_MAX_K];
+    _uint_t ent_orig_r[INC_MWB_MAX_NNZ];
+    _uint_t ent_orig_c[INC_MWB_MAX_NNZ];
     int ent_ui[INC_MWB_MAX_NNZ];
     int ent_vj[INC_MWB_MAX_NNZ];
     size_t ent_pos[INC_MWB_MAX_NNZ];
@@ -1184,11 +1219,13 @@ static int mwb_try_update(
     {
         size_t pos = inc->chg_pos_buf[e];
         double dv = csr_ax[pos] - inc->base_ax[pos];
+        _uint_t orow = inc->chg_ent_row_buf[e];
+        _uint_t ocol = inc->chg_cols_buf[e];
         _uint_t sr, sc;
         int ui = -1, vj = -1;
         if (dv == 0.0) continue;
-        sr = ctx->row_inv[inc->chg_ent_row_buf[e]];
-        sc = ctx->col_to_step[inc->chg_cols_buf[e]];
+        sr = ctx->row_inv[orow];
+        sc = ctx->col_to_step[ocol];
         for (i = 0; i < kr; ++i) { if (u_steps[i] == sr) { ui = i; break; } }
         if (ui < 0)
         {
@@ -1203,10 +1240,12 @@ static int mwb_try_update(
             vj = kc;
             v_steps[kc++] = sc;
         }
-        ent_ui[nnz_kept]  = ui;
-        ent_vj[nnz_kept]  = vj;
-        ent_pos[nnz_kept] = pos;
-        ent_dv[nnz_kept]  = dv;
+        ent_orig_r[nnz_kept] = orow;
+        ent_orig_c[nnz_kept] = ocol;
+        ent_ui[nnz_kept]     = ui;
+        ent_vj[nnz_kept]     = vj;
+        ent_pos[nnz_kept]    = pos;
+        ent_dv[nnz_kept]     = dv;
         nnz_kept++;
     }
     if (nnz_kept == 0 || kr == 0 || kc == 0) return NICS_OK;
@@ -1324,7 +1363,10 @@ static int mwb_try_update(
     /* Assemble dense k x k capacitance matrix (smaller of kr, kc) */
     {
         double *C = inc->mwb_C;
+        double ent_dv_s[INC_MWB_MAX_NNZ];
         int use_row_side = (kr <= kc) ? 1 : 0;
+        for (i = 0; i < nnz_kept; ++i)
+            ent_dv_s[i] = ent_dv[i] * nics_mf32_mwb_entry_scale(ctx, u_steps[ent_ui[i]], v_steps[ent_vj[i]]);
         memset(C, 0, (size_t)k * (size_t)k * sizeof(double));
         for (i = 0; i < k; ++i) C[i * k + i] = 1.0;
 
@@ -1333,7 +1375,7 @@ static int mwb_try_update(
             for (i = 0; i < nnz_kept; ++i)
             {
                 int ui = ent_ui[i], sv = inc->mwb_v_map[ent_vj[i]];
-                double dv = ent_dv[i];
+                double dv = ent_dv_s[i];
                 double *crow = C + (size_t)ui * (size_t)kr;
                 const double *grow = inc->mwb_G_cache + (size_t)sv * INC_MWB_CACHE_MAX;
                 for (j = 0; j < kr; ++j)
@@ -1345,7 +1387,7 @@ static int mwb_try_update(
             for (i = 0; i < nnz_kept; ++i)
             {
                 int su = inc->mwb_u_map[ent_ui[i]], vj = ent_vj[i];
-                double dv = ent_dv[i];
+                double dv = ent_dv_s[i];
                 for (j = 0; j < kc; ++j)
                 {
                     int sv = inc->mwb_v_map[j];
@@ -1363,10 +1405,13 @@ static int mwb_try_update(
         inc->mwb_kc = kc;
         inc->mwb_k = k;
         inc->mwb_nnz = nnz_kept;
+        memcpy(inc->mwb_ent_orig_r, ent_orig_r, (size_t)nnz_kept * sizeof(_uint_t));
+        memcpy(inc->mwb_ent_orig_c, ent_orig_c, (size_t)nnz_kept * sizeof(_uint_t));
         memcpy(inc->mwb_ent_ui,  ent_ui,  (size_t)nnz_kept * sizeof(int));
         memcpy(inc->mwb_ent_vj,  ent_vj,  (size_t)nnz_kept * sizeof(int));
         memcpy(inc->mwb_ent_pos, ent_pos, (size_t)nnz_kept * sizeof(size_t));
         memcpy(inc->mwb_ent_dv,  ent_dv,  (size_t)nnz_kept * sizeof(double));
+        memcpy(inc->mwb_ent_dv_scaled, ent_dv_s, (size_t)nnz_kept * sizeof(double));
         inc->mwb_active = 1;
         inc->wb_active = 0;
         inc->wb_k = 0;
@@ -1405,7 +1450,7 @@ void nics_inc_mwb_apply_y(const NicsLUContext *ctx, double *y)
         /* 2a. w = M p */
         memset(w, 0, (size_t)kr * sizeof(double));
         for (t = 0; t < inc->mwb_nnz; ++t)
-            w[inc->mwb_ent_ui[t]] += inc->mwb_ent_dv[t] * p[inc->mwb_ent_vj[t]];
+            w[inc->mwb_ent_ui[t]] += inc->mwb_ent_dv_scaled[t] * p[inc->mwb_ent_vj[t]];
         /* 2b. Solve P C u_coeff = w in place (k = kr) */
         for (i = 0; i < k; ++i)
         {
@@ -1455,7 +1500,7 @@ void nics_inc_mwb_apply_y(const NicsLUContext *ctx, double *y)
         /* 2b. w = M p */
         memset(w, 0, (size_t)kr * sizeof(double));
         for (t = 0; t < inc->mwb_nnz; ++t)
-            w[inc->mwb_ent_ui[t]] += inc->mwb_ent_dv[t] * p[inc->mwb_ent_vj[t]];
+            w[inc->mwb_ent_ui[t]] += inc->mwb_ent_dv_scaled[t] * p[inc->mwb_ent_vj[t]];
         /* 3. y -= U_hat w */
         for (i = 0; i < kr; ++i)
         {

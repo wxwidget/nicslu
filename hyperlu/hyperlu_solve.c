@@ -724,7 +724,8 @@ int nics_solve_base(NicsLUContext *ctx, const _double_t *b, _double_t *x)
     if (ctx->mf_valid && ctx->mf_dirty)
         return ctx->mf_is_ext
                ? nics_mf_solve_real_ext(ctx, b, x, 0)
-               : nics_mf_solve_real(ctx, b, x, 0);
+               : (ctx->mf32_active ? nics_mf32_solve_raw(ctx, b, x, 0)
+                                   : nics_mf_solve_real(ctx, b, x, 0));
     if (ctx->tail_dense_valid && ctx->tail_dense_dirty)
         return nics_td_solve(ctx, b, x);
     if (ctx->et_csr_valid && !ctx->mf_dirty && !ctx->tail_dense_dirty && !ctx->sn_dirty &&
@@ -859,9 +860,20 @@ int NicsLU_Solve(INicsLU inst, _double_t b[], _double_t x[])
     dst = x ? x : b;
     wb_on = nics_inc_wb_active(ctx);
 
-    ret = nics_solve_base(ctx, b, dst);
-    if (ret == NICS_OK && wb_on)
-        ret = nics_inc_wb_apply(ctx, dst);
+    if (ctx->mf_valid && !ctx->is_complex && !ctx->mf_is_ext && ctx->mf32_active && !wb_on)
+    {
+        const _double_t *base_ax = nics_inc_get_base_ax(ctx);
+        if (base_ax)
+            ret = nics_mf32_solve_and_refine(ctx, base_ax, b, dst, 1, 6);
+        else
+            ret = nics_mf32_solve_raw(ctx, b, dst, 0);
+    }
+    else
+    {
+        ret = nics_solve_base(ctx, b, dst);
+        if (ret == NICS_OK && wb_on)
+            ret = nics_inc_wb_apply(ctx, dst);
+    }
 
     if (ctx->cfg[0] != 0.0 && ret == NICS_OK)
     {
@@ -1052,6 +1064,7 @@ int NicsLU_ConditionNumber(INicsLU inst, const _double_t ax[], _double_t *cond)
     if (!ctx->analyzed) return NICS_ERR_NOT_ANALYZED;
     if (!ctx->factorized || !ctx->use_flat_lu) return NICS_ERR_NOT_FACTORIZED;
     { int rc_wb = nics_inc_materialize_if_wb(ctx); if (rc_wb != NICS_OK) return rc_wb; }
+    { int rc_32 = nics_mf32_materialize_fp64(ctx); if (rc_32 != NICS_OK) return rc_32; }
     if (ctx->mf_valid && (ctx->mf_dirty || !ctx->lu_l_ap || !ctx->lu_u_ap)) { if (ctx->is_complex) nics_mf_sync_complex_to_flat(ctx); else if (ctx->mf_is_ext) nics_mf_sync_real_ext_to_flat(ctx); else nics_mf_sync_to_flat_lu(ctx); }
     if (!ctx->lu_l_ap || !ctx->lu_u_ap) return NICS_ERR_OOM;
     if (ctx->sn_dirty) nics_sync_sn_to_flat_u(ctx);
@@ -1165,6 +1178,7 @@ int NicsLU_Determinant(INicsLU inst, _double_t *det_coef, _double_t *det_expn)
     if (!ctx || !det_coef || !det_expn) return NICS_ERR_ARGUMENT;
     if (!ctx->factorized || !ctx->use_flat_lu) return NICS_ERR_NOT_FACTORIZED;
     { int rc_wb = nics_inc_materialize_if_wb(ctx); if (rc_wb != NICS_OK) return rc_wb; }
+    { int rc_32 = nics_mf32_materialize_fp64(ctx); if (rc_32 != NICS_OK) return rc_32; }
     if (ctx->mf_valid && (ctx->mf_dirty || !ctx->lu_l_ap || !ctx->lu_u_ap)) { if (ctx->is_complex) nics_mf_sync_complex_to_flat(ctx); else if (ctx->mf_is_ext) nics_mf_sync_real_ext_to_flat(ctx); else nics_mf_sync_to_flat_lu(ctx); }
     if (!ctx->lu_l_ap || !ctx->lu_u_ap) return NICS_ERR_OOM;
     if (ctx->sn_dirty) nics_sync_sn_to_flat_u(ctx);
@@ -1369,6 +1383,7 @@ int NicsLU_GetFactors(
     if (!ctx) return NICS_ERR_INVALID_HANDLE;
     if (!ctx->factorized || !ctx->use_flat_lu) return NICS_ERR_NOT_FACTORIZED;
     { int rc_wb = nics_inc_materialize_if_wb(ctx); if (rc_wb != NICS_OK) return rc_wb; }
+    { int rc_32 = nics_mf32_materialize_fp64(ctx); if (rc_32 != NICS_OK) return rc_32; }
     if (ctx->mf_valid && (ctx->mf_dirty || !ctx->lu_l_ap || !ctx->lu_u_ap)) { if (ctx->is_complex) nics_mf_sync_complex_to_flat(ctx); else if (ctx->mf_is_ext) nics_mf_sync_real_ext_to_flat(ctx); else nics_mf_sync_to_flat_lu(ctx); }
     if (!ctx->lu_l_ap || !ctx->lu_u_ap) return NICS_ERR_OOM;
     if (ctx->sn_dirty) nics_sync_sn_to_flat_u(ctx);

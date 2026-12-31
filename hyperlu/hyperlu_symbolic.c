@@ -445,6 +445,9 @@ void nics_reset_factors(NicsLUContext *ctx)
     ctx->factor_mem_bytes = 0;
     ctx->det_valid = 0;
     ctx->cond_buf_valid = 0;
+    ctx->mf32_active = 0;
+    ctx->mf32_disabled = 0;
+    ctx->mf32_verified = 0;
 }
 
 /*

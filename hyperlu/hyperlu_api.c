@@ -1198,12 +1198,66 @@ int NicsLU_Factorize(INicsLU inst, const _double_t ax[], int threads)
     use_t = decide_threads(ctx, threads, 0);
     int allow_static = (!ctx->static_piv_failed && ctx->cfg[23] != 0.0);
 
-    /* Ultra-fast Path 0: Multifrontal supernodal DGEMM / ZGEMM (real, real_ext, and complex)! */
+    /* Ultra-fast Path 0: Multifrontal supernodal SGEMM (FP32+IR) / DGEMM / ZGEMM! */
     if (allow_static && ctx->has_sym_lu && ctx->mf_valid &&
         (ctx->is_complex || ctx->mf_is_ext || !ctx->has_static_scale) &&
         ctx->cfg[12] == 0.0 && ctx->cfg[18] <= 0.0)
     {
         double saved_stat15 = ctx->stat[15];
+        int mf32_ok = 0;
+
+        /* Wave 8A: Mixed-precision FP32 AVX-512F MF + FP64 IR/GMRES(6)-IR */
+        if (!ctx->is_complex && !ctx->mf_is_ext && !ctx->has_static_scale &&
+            !ctx->btf_active && !ctx->mf32_disabled &&
+            ctx->stat[3] >= 2.0e9 && ctx->stat[4] > 0.0 && (ctx->stat[3] / ctx->stat[4]) >= 250.0)
+        {
+            ctx->par_check_piv_stab = 1;
+            if (use_t > 1)
+                ret = nics_mf32_factor_parallel(ctx, csr_ax, use_t);
+            else
+            {
+                ctx->active_threads = 1;
+                ret = nics_mf32_factor_serial(ctx, csr_ax);
+            }
+            ctx->par_check_piv_stab = 0;
+            if (ret == NICS_OK)
+            {
+                ctx->mf32_active = 1;
+                if (!ctx->mf32_verified)
+                {
+                    if (nics_mf32_verify_probe(ctx, csr_ax) == NICS_OK)
+                    {
+                        ctx->mf32_verified = 1;
+                        mf32_ok = 1;
+                    }
+                    else
+                    {
+                        ctx->mf32_active = 0;
+                        ctx->mf32_disabled = 1;
+                    }
+                }
+                else
+                {
+                    mf32_ok = 1;
+                }
+            }
+            else
+            {
+                ctx->mf32_active = 0;
+                ctx->mf32_disabled = 1;
+            }
+            if (mf32_ok)
+            {
+                ctx->mf_dirty = 1;
+                ctx->sn_dirty = 0;
+                ctx->stat[15] = saved_stat15;
+                ctx->stat[14] += 1.0;
+                ctx->stat[17] = 3.0;
+                goto FACTOR_DONE;
+            }
+        }
+
+        ctx->mf32_active = 0;
         ctx->par_check_piv_stab = 1;
         if (use_t > 1)
             ret = ctx->is_complex
@@ -1402,6 +1456,33 @@ int NicsLU_ReFactorize(INicsLU inst, const _double_t ax[], int threads)
         (ctx->is_complex || ctx->mf_is_ext || !ctx->has_static_scale) &&
         ctx->cfg[12] == 0.0 && ctx->cfg[18] <= 0.0)
     {
+        if (ctx->mf32_verified && !ctx->mf32_disabled &&
+            !ctx->is_complex && !ctx->mf_is_ext && !ctx->has_static_scale &&
+            !ctx->btf_active &&
+            ctx->stat[3] >= 2.0e9 && ctx->stat[4] > 0.0 && (ctx->stat[3] / ctx->stat[4]) >= 250.0)
+        {
+            if (use_t > 1)
+                ret = nics_mf32_factor_parallel(ctx, csr_ax, use_t);
+            else
+            {
+                ctx->active_threads = 1;
+                ret = nics_mf32_factor_serial(ctx, csr_ax);
+            }
+            if (ret == NICS_OK)
+            {
+                double dt = 0.0;
+                ctx->mf32_active = 1;
+                ctx->mf_dirty = 1;
+                ctx->sn_dirty = 0;
+                if (ctx->cfg[0] != 0.0) { dt = nics_now_sec() - t0; ctx->stat[1] = dt; }
+                nics_inc_commit_base(ctx, csr_ax, dt, (use_t > 1) ? 1 : 0);
+                return NICS_OK;
+            }
+            ctx->mf32_active = 0;
+            ctx->mf32_disabled = 1;
+        }
+
+        ctx->mf32_active = 0;
         if (use_t > 1)
             ret = ctx->is_complex
                   ? nics_mf_factor_complex_parallel(ctx, csr_ax, use_t)
