@@ -557,21 +557,82 @@ int NicsLU_Analyze(
                                         for (m_i = 0; m_i < 6; ++m_i) bcands[m_i].method = bm[m_i];
                                         if (ord_mode == ORDERING_BEST_PARALLEL)
                                         {
-                                            _uint_t *bp0 = (_uint_t *)malloc((size_t)bs * sizeof(_uint_t));
-                                            double t_s0 = nics_now_sec(), t_seed, fl_eff;
-                                            bcands[0].perm = bp0;
-                                            bcands[0].status = NICS_ERR_OOM;
-                                            if (bp0 && nics_compute_ordering_and_cost(ORDERING_AMDF, bs, sub_sap, sub_sai, dth, bp0,
-                                                                                      &bcands[0].etree_height, &bcands[0].pred_flops,
-                                                                                      &bcands[0].pred_nnz) == NICS_OK)
+                                            if (sub_sap[bs] < 60000U)
                                             {
-                                                bcands[0].status = NICS_OK;
-                                            }
-                                            t_seed = nics_now_sec() - t_s0;
-                                            fl_eff = bcands[0].pred_flops * (ctx->is_complex ? 4.0 : 1.0);
-                                            if (bcands[0].status == NICS_OK && fl_eff < 4.0e6)
-                                            {
-                                                n_bc = 1;
+                                                _uint_t *bp0 = (_uint_t *)malloc((size_t)bs * sizeof(_uint_t));
+                                                double fl_eff;
+                                                bcands[0].perm = bp0;
+                                                bcands[0].status = NICS_ERR_OOM;
+                                                if (bp0 && nics_compute_ordering_and_cost(ORDERING_AMDF, bs, sub_sap, sub_sai, dth, bp0,
+                                                                                          &bcands[0].etree_height, &bcands[0].pred_flops,
+                                                                                          &bcands[0].pred_nnz) == NICS_OK)
+                                                {
+                                                    bcands[0].status = NICS_OK;
+                                                }
+                                                fl_eff = bcands[0].pred_flops * (ctx->is_complex ? 4.0 : 1.0);
+                                                if (bcands[0].status == NICS_OK && fl_eff < 3.5e7)
+                                                {
+                                                    n_bc = 1;
+                                                }
+                                                else
+                                                {
+                                                    _uint_t saved_n = ctx->n;
+                                                    _uint_t saved_sym_n = ctx->par_sym_n;
+                                                    _uint_t saved_orig_n = ctx->par_orig_n;
+                                                    const _uint_t *saved_vwgt = ctx->par_sym_vwgt;
+                                                    _uint_t *saved_rpi = ctx->row_perm_init;
+                                                    double seed_fl = (bcands[0].status == NICS_OK) ? bcands[0].pred_flops : 1e300;
+                                                    uint64_t seed_bits;
+                                                    memcpy(&seed_bits, &seed_fl, sizeof(double));
+                                                    n_bc = 4;
+                                                    if (ctx->is_complex)
+                                                    {
+                                                        bcands[1].method = ORDERING_AMO1;
+                                                        bcands[2].method = ORDERING_AMO3;
+                                                        bcands[3].method = ORDERING_AMD;
+                                                    }
+                                                    else
+                                                    {
+                                                        bcands[1].method = ORDERING_AMO2;
+                                                        bcands[2].method = ORDERING_AMO3;
+                                                        bcands[3].method = ORDERING_AMO1;
+                                                    }
+                                                    ctx->n = bs;
+                                                    ctx->row_perm_init = NULL;
+                                                    ctx->par_sym_ap = sub_sap;
+                                                    ctx->par_sym_ai = sub_sai;
+                                                    ctx->par_sym_n = bs;
+                                                    ctx->par_orig_n = bs;
+                                                    ctx->par_sym_vwgt = NULL;
+                                                    ctx->par_dense_thresh = dth;
+                                                    ctx->par_order_cands = &bcands[1];
+                                                    ctx->par_order_count = 3;
+                                                    ctx->par_order_next = 0;
+                                                    ctx->par_order_abort_nd = 0;
+                                                    ctx->par_order_amd_done = 0;
+                                                    ctx->par_order_amd_total = 0;
+                                                    ctx->par_order_allow_lb_prune = (!use_nnz && bcands[0].status == NICS_OK) ? 1 : 0;
+                                                    ctx->par_order_best_fl_bits = seed_bits;
+                                                    if (bs >= 256 && ctx->threads_created && ctx->pool_size > 1)
+                                                    {
+                                                        ctx->active_threads = (ctx->pool_size < 3) ? ctx->pool_size : 3;
+                                                        nics_parallel_dispatch(ctx, NICS_JOB_ORDERING);
+                                                    }
+                                                    else if (bs >= 256)
+                                                    {
+                                                        run_order_cands_parallel_temp(ctx, 3);
+                                                    }
+                                                    else
+                                                    {
+                                                        for (m_i = 1; m_i < n_bc; ++m_i)
+                                                            nics_run_ordering_candidate(ctx, &bcands[m_i]);
+                                                    }
+                                                    ctx->n = saved_n;
+                                                    ctx->par_sym_n = saved_sym_n;
+                                                    ctx->par_orig_n = saved_orig_n;
+                                                    ctx->par_sym_vwgt = saved_vwgt;
+                                                    ctx->row_perm_init = saved_rpi;
+                                                }
                                             }
                                             else
                                             {
@@ -580,10 +641,23 @@ int NicsLU_Analyze(
                                                 _uint_t saved_orig_n = ctx->par_orig_n;
                                                 const _uint_t *saved_vwgt = ctx->par_sym_vwgt;
                                                 _uint_t *saved_rpi = ctx->row_perm_init;
-                                                double seed_fl = (bcands[0].status == NICS_OK) ? bcands[0].pred_flops : 1e300;
-                                                uint64_t seed_bits;
-                                                memcpy(&seed_bits, &seed_fl, sizeof(double));
-                                                n_bc = (t_seed > 0.025) ? 4 : 6;
+                                                double inf_fl = 1e300;
+                                                uint64_t inf_bits;
+                                                memcpy(&inf_bits, &inf_fl, sizeof(double));
+                                                n_bc = 4;
+                                                bcands[0].method = ORDERING_AMDF;
+                                                if (ctx->is_complex)
+                                                {
+                                                    bcands[1].method = ORDERING_AMO1;
+                                                    bcands[2].method = ORDERING_AMO3;
+                                                    bcands[3].method = ORDERING_AMD;
+                                                }
+                                                else
+                                                {
+                                                    bcands[1].method = ORDERING_AMO2;
+                                                    bcands[2].method = ORDERING_AMO3;
+                                                    bcands[3].method = ORDERING_AMO1;
+                                                }
                                                 ctx->n = bs;
                                                 ctx->row_perm_init = NULL;
                                                 ctx->par_sym_ap = sub_sap;
@@ -592,27 +666,26 @@ int NicsLU_Analyze(
                                                 ctx->par_orig_n = bs;
                                                 ctx->par_sym_vwgt = NULL;
                                                 ctx->par_dense_thresh = dth;
-                                                ctx->par_order_cands = &bcands[1];
-                                                ctx->par_order_count = n_bc - 1;
+                                                ctx->par_order_cands = bcands;
+                                                ctx->par_order_count = 4;
                                                 ctx->par_order_next = 0;
                                                 ctx->par_order_abort_nd = 0;
                                                 ctx->par_order_amd_done = 0;
                                                 ctx->par_order_amd_total = 0;
-                                                ctx->par_order_allow_lb_prune = (!use_nnz && bcands[0].status == NICS_OK) ? 1 : 0;
-                                                ctx->par_order_best_fl_bits = seed_bits;
+                                                ctx->par_order_allow_lb_prune = !use_nnz;
+                                                ctx->par_order_best_fl_bits = inf_bits;
                                                 if (bs >= 256 && ctx->threads_created && ctx->pool_size > 1)
                                                 {
-                                                    int rem = n_bc - 1;
-                                                    ctx->active_threads = (ctx->pool_size < rem) ? ctx->pool_size : rem;
+                                                    ctx->active_threads = (ctx->pool_size < 4) ? ctx->pool_size : 4;
                                                     nics_parallel_dispatch(ctx, NICS_JOB_ORDERING);
                                                 }
-                                                else if (bs >= 512)
+                                                else if (bs >= 256)
                                                 {
-                                                    run_order_cands_parallel_temp(ctx, n_bc - 1);
+                                                    run_order_cands_parallel_temp(ctx, 4);
                                                 }
                                                 else
                                                 {
-                                                    for (m_i = 1; m_i < n_bc; ++m_i)
+                                                    for (m_i = 0; m_i < n_bc; ++m_i)
                                                         nics_run_ordering_candidate(ctx, &bcands[m_i]);
                                                 }
                                                 ctx->n = saved_n;
@@ -830,57 +903,90 @@ int NicsLU_Analyze(
 
             if (ord_mode == ORDERING_BEST_PARALLEL && !use_nd && n < 20000)
             {
-                double t_s0 = nics_now_sec(), t_seed, fl_eff;
-                cands[0].method = ORDERING_AMDF;
-                nics_run_ordering_candidate(ctx, &cands[0]);
-                t_seed = nics_now_sec() - t_s0;
-                fl_eff = cands[0].pred_flops * (ctx->is_complex ? 4.0 : 1.0);
-                if (cands[0].status == NICS_OK && fl_eff < 4.0e6)
+                if (sym_ap[n] < 60000U)
                 {
-                    n_cands = 1;
-                }
-                else
-                {
-                    int rem;
-                    if (t_seed > 0.025)
+                    double fl_eff;
+                    cands[0].method = ORDERING_AMDF;
+                    nics_run_ordering_candidate(ctx, &cands[0]);
+                    fl_eff = cands[0].pred_flops * (ctx->is_complex ? 4.0 : 1.0);
+                    if (cands[0].status == NICS_OK && fl_eff < 3.5e7)
                     {
-                        n_cands = 4;
-                        cands[1].method = ORDERING_AMO2;
-                        cands[2].method = ORDERING_AMO3;
-                        cands[3].method = ORDERING_AMO1;
+                        n_cands = 1;
                     }
                     else
                     {
-                        n_cands = 6;
+                        n_cands = 4;
+                        if (ctx->is_complex)
+                        {
+                            cands[1].method = ORDERING_AMO1;
+                            cands[2].method = ORDERING_AMO3;
+                            cands[3].method = ORDERING_AMD;
+                        }
+                        else
+                        {
+                            cands[1].method = ORDERING_AMO2;
+                            cands[2].method = ORDERING_AMO3;
+                            cands[3].method = ORDERING_AMO1;
+                        }
+                        if (cands[0].status == NICS_OK)
+                        {
+                            uint64_t sb;
+                            memcpy(&sb, &cands[0].pred_flops, sizeof(double));
+                            ctx->par_order_best_fl_bits = sb;
+                            ctx->par_order_allow_lb_prune = !use_nnz;
+                        }
+                        ctx->par_order_cands = &cands[1];
+                        ctx->par_order_count = 3;
+                        ctx->par_order_next = 0;
+                        if (ctx->threads_created && ctx->pool_size > 1 && n >= 256)
+                        {
+                            ctx->active_threads = (ctx->pool_size < 3) ? ctx->pool_size : 3;
+                            nics_parallel_dispatch(ctx, NICS_JOB_ORDERING);
+                        }
+                        else if (n >= 256)
+                        {
+                            run_order_cands_parallel_temp(ctx, 3);
+                        }
+                        else
+                        {
+                            for (c = 1; c < n_cands; ++c)
+                                nics_run_ordering_candidate(ctx, &cands[c]);
+                        }
+                    }
+                }
+                else
+                {
+                    n_cands = 4;
+                    cands[0].method = ORDERING_AMDF;
+                    if (ctx->is_complex)
+                    {
+                        cands[1].method = ORDERING_AMO1;
+                        cands[2].method = ORDERING_AMO3;
+                        cands[3].method = ORDERING_AMD;
+                    }
+                    else
+                    {
                         cands[1].method = ORDERING_AMO2;
                         cands[2].method = ORDERING_AMO3;
                         cands[3].method = ORDERING_AMO1;
-                        cands[4].method = ORDERING_AMM;
-                        cands[5].method = ORDERING_AMD;
                     }
-                    rem = n_cands - 1;
-                    if (cands[0].status == NICS_OK)
-                    {
-                        uint64_t sb;
-                        memcpy(&sb, &cands[0].pred_flops, sizeof(double));
-                        ctx->par_order_best_fl_bits = sb;
-                        ctx->par_order_allow_lb_prune = !use_nnz;
-                    }
-                    ctx->par_order_cands = &cands[1];
-                    ctx->par_order_count = rem;
+                    ctx->par_order_best_fl_bits = inf_bits;
+                    ctx->par_order_allow_lb_prune = !use_nnz;
+                    ctx->par_order_cands = cands;
+                    ctx->par_order_count = 4;
                     ctx->par_order_next = 0;
                     if (ctx->threads_created && ctx->pool_size > 1 && n >= 256)
                     {
-                        ctx->active_threads = (ctx->pool_size < rem) ? ctx->pool_size : rem;
+                        ctx->active_threads = (ctx->pool_size < 4) ? ctx->pool_size : 4;
                         nics_parallel_dispatch(ctx, NICS_JOB_ORDERING);
                     }
                     else if (n >= 256)
                     {
-                        run_order_cands_parallel_temp(ctx, rem);
+                        run_order_cands_parallel_temp(ctx, 4);
                     }
                     else
                     {
-                        for (c = 1; c < n_cands; ++c)
+                        for (c = 0; c < n_cands; ++c)
                             nics_run_ordering_candidate(ctx, &cands[c]);
                     }
                 }

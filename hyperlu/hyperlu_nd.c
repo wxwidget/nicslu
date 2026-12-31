@@ -1233,7 +1233,10 @@ static int nd_multilevel_bisect(const NDGraph *g, unsigned char *part_out, const
         for (l = 1; l < nlev; ++l) nd_free_graph(&levels[l]);
         return NICS_ERR_CANCELLED;
     }
-    nd_init_bisect(&levels[nlev - 1], cpart, (g->total_vw >= 4000U) ? 6 : 2, abort_flag);
+    {
+        int n_seeds = (g->total_vw >= 12000U) ? 6 : ((g->total_vw >= 4000U) ? 3 : 2);
+        nd_init_bisect(&levels[nlev - 1], cpart, n_seeds, abort_flag);
+    }
 
     for (l = nlev - 1; l >= 1; --l)
     {
@@ -1261,13 +1264,37 @@ static int nd_multilevel_bisect(const NDGraph *g, unsigned char *part_out, const
 
 static void nd_build_csets_rec(
     const NDGraph *g, const _uint_t *orig_ids,
-    _uint_t *cset, _uint_t *cset_counter, int depth,
+    _uint_t *cset, _uint_t *cset_counter, int depth, int max_par_depth,
+    const volatile int *abort_flag);
+
+typedef struct NDRecTask
+{
+    const NDGraph      *g;
+    const _uint_t      *orig_ids;
+    _uint_t            *cset;
+    _uint_t             cset_counter;
+    int                 depth;
+    int                 max_par_depth;
+    const volatile int *abort_flag;
+} NDRecTask;
+
+static void *nd_rec_worker(void *arg)
+{
+    NDRecTask *t = (NDRecTask *)arg;
+    nd_build_csets_rec(t->g, t->orig_ids, t->cset, &t->cset_counter,
+                       t->depth, t->max_par_depth, t->abort_flag);
+    return NULL;
+}
+
+static void nd_build_csets_rec(
+    const NDGraph *g, const _uint_t *orig_ids,
+    _uint_t *cset, _uint_t *cset_counter, int depth, int max_par_depth,
     const volatile int *abort_flag)
 {
     _uint_t n = g->n, i;
     if (abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))
         return;
-    if (n <= 64U || g->total_vw <= 192U || depth >= 16)
+    if (n <= 48U || g->total_vw <= 240U || depth >= 14)
     {
         _uint_t cid = (*cset_counter)++;
         for (i = 0; i < n; ++i) cset[orig_ids[i]] = cid;
@@ -1288,7 +1315,7 @@ static void nd_build_csets_rec(
     _uint_t cnt[3] = {0, 0, 0};
     _uint_t vw[3] = {0, 0, 0};
     for (i = 0; i < n; ++i) { cnt[part[i]]++; vw[part[i]] += g->vwgt[i]; }
-    if (vw[0] < 48U || vw[1] < 48U || cnt[0] < 16U || cnt[1] < 16U)
+    if (vw[0] < 64U || vw[1] < 64U || cnt[0] < 12U || cnt[1] < 12U)
     {
         free(part);
         _uint_t cid = (*cset_counter)++;
@@ -1296,73 +1323,114 @@ static void nd_build_csets_rec(
         return;
     }
 
-    /* Extract induced subgraphs A (part=0) and B (part=1), assign S (part=2) after children */
+    /* Extract both induced subgraphs A (part=0) and B (part=1), assign S (part=2) after children */
     _uint_t *loc_id = (_uint_t *)malloc((size_t)n * sizeof(_uint_t));
     if (!loc_id) { free(part); _uint_t cid = (*cset_counter)++; for (i = 0; i < n; ++i) cset[orig_ids[i]] = cid; return; }
+
+    NDGraph sg[2];
+    _uint_t *sub_orig[2] = { NULL, NULL };
+    int sg_ok[2] = { 0, 0 };
+    memset(sg, 0, sizeof(sg));
 
     for (int side = 0; side < 2; ++side)
     {
         _uint_t sn = cnt[side], k_idx = 0;
-        NDGraph sg;
-        _uint_t *sub_orig = (_uint_t *)malloc((size_t)sn * sizeof(_uint_t));
         size_t e_cnt = 0;
+        sub_orig[side] = (_uint_t *)malloc((size_t)sn * sizeof(_uint_t));
         for (i = 0; i < n; ++i)
         {
             if (part[i] == (unsigned char)side)
             {
                 loc_id[i] = k_idx;
-                sub_orig[k_idx++] = orig_ids[i];
+                if (sub_orig[side]) sub_orig[side][k_idx] = orig_ids[i];
+                k_idx++;
                 e_cnt += (size_t)(g->xadj[i + 1] - g->xadj[i]);
             }
         }
-        memset(&sg, 0, sizeof(sg));
-        sg.n = sn;
-        sg.total_vw = vw[side];
-        sg.xadj = (_uint_t *)malloc(((size_t)sn + 1) * sizeof(_uint_t));
-        sg.vwgt = (_uint_t *)malloc((size_t)sn * sizeof(_uint_t));
-        sg.adjncy = (_uint_t *)malloc((e_cnt ? e_cnt : 1) * sizeof(_uint_t));
-        sg.ewgt   = (_uint_t *)malloc((e_cnt ? e_cnt : 1) * sizeof(_uint_t));
-        if (sub_orig && sg.xadj && sg.vwgt && sg.adjncy && sg.ewgt)
+        sg[side].n = sn;
+        sg[side].total_vw = vw[side];
+        sg[side].xadj   = (_uint_t *)malloc(((size_t)sn + 1) * sizeof(_uint_t));
+        sg[side].vwgt   = (_uint_t *)malloc((size_t)sn * sizeof(_uint_t));
+        sg[side].adjncy = (_uint_t *)malloc((e_cnt ? e_cnt : 1) * sizeof(_uint_t));
+        sg[side].ewgt   = (_uint_t *)malloc((e_cnt ? e_cnt : 1) * sizeof(_uint_t));
+        if (sub_orig[side] && sg[side].xadj && sg[side].vwgt && sg[side].adjncy && sg[side].ewgt)
         {
             size_t epos = 0;
-            sg.xadj[0] = 0;
+            sg[side].xadj[0] = 0;
             k_idx = 0;
             for (i = 0; i < n; ++i)
             {
                 if (part[i] == (unsigned char)side)
                 {
-                    sg.vwgt[k_idx++] = g->vwgt[i];
+                    sg[side].vwgt[k_idx++] = g->vwgt[i];
                     for (_uint_t p = g->xadj[i]; p < g->xadj[i + 1]; ++p)
                     {
                         _uint_t v = g->adjncy[p];
                         if (part[v] == (unsigned char)side)
                         {
-                            sg.adjncy[epos] = loc_id[v];
-                            sg.ewgt[epos]   = 1;
+                            sg[side].adjncy[epos] = loc_id[v];
+                            sg[side].ewgt[epos]   = 1;
                             epos++;
                         }
                     }
-                    sg.xadj[k_idx] = (_uint_t)epos;
+                    sg[side].xadj[k_idx] = (_uint_t)epos;
                 }
             }
-            nd_build_csets_rec(&sg, sub_orig, cset, cset_counter, depth + 1, abort_flag);
+            sg_ok[side] = 1;
+        }
+    }
+    free(loc_id);
+
+    int do_par = (depth < max_par_depth && sg_ok[0] && sg_ok[1] &&
+                  vw[0] >= 6000U && vw[1] >= 6000U &&
+                  cnt[0] >= 1000U && cnt[1] >= 1000U);
+    if (do_par)
+    {
+        NDRecTask task1 = { &sg[1], sub_orig[1], cset, 0, depth + 1, max_par_depth, abort_flag };
+        pthread_t th1;
+        int spawned = (pthread_create(&th1, NULL, nd_rec_worker, &task1) == 0);
+        nd_build_csets_rec(&sg[0], sub_orig[0], cset, cset_counter, depth + 1, max_par_depth, abort_flag);
+        if (spawned)
+        {
+            pthread_join(th1, NULL);
+            if (!(abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE)))
+            {
+                _uint_t off1 = *cset_counter;
+                for (i = 0; i < cnt[1]; ++i) cset[sub_orig[1][i]] += off1;
+                *cset_counter = off1 + task1.cset_counter;
+            }
         }
         else
         {
-            _uint_t cid = (*cset_counter)++;
-            if (sub_orig) for (i = 0; i < sn; ++i) cset[sub_orig[i]] = cid;
+            nd_build_csets_rec(&sg[1], sub_orig[1], cset, cset_counter, depth + 1, max_par_depth, abort_flag);
         }
-        free(sub_orig);
-        nd_free_graph(&sg);
+    }
+    else
+    {
+        for (int side = 0; side < 2; ++side)
+        {
+            if (sg_ok[side])
+            {
+                nd_build_csets_rec(&sg[side], sub_orig[side], cset, cset_counter, depth + 1, max_par_depth, abort_flag);
+            }
+            else if (!(abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE)))
+            {
+                _uint_t cid = (*cset_counter)++;
+                for (i = 0; i < n; ++i)
+                    if (part[i] == (unsigned char)side) cset[orig_ids[i]] = cid;
+            }
+        }
     }
 
-    if (cnt[2] > 0)
+    free(sub_orig[0]); nd_free_graph(&sg[0]);
+    free(sub_orig[1]); nd_free_graph(&sg[1]);
+
+    if (!(abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE)) && cnt[2] > 0)
     {
         _uint_t sid = (*cset_counter)++;
         for (i = 0; i < n; ++i) if (part[i] == 2) cset[orig_ids[i]] = sid;
     }
 
-    free(loc_id);
     free(part);
 }
 
@@ -1414,7 +1482,11 @@ int nics_nd_camd_order_w(
     root.total_vw = total_vw;
     for (size_t p = 0; p < nnz; ++p) root.ewgt[p] = 1;
 
-    nd_build_csets_rec(&root, orig_ids, cset, &cset_counter, 0, abort_flag);
+    {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        int max_par_depth = (ncpu >= 4) ? 2 : ((ncpu >= 2) ? 1 : 0);
+        nd_build_csets_rec(&root, orig_ids, cset, &cset_counter, 0, max_par_depth, abort_flag);
+    }
 
     free(orig_ids); free(root.vwgt); free(root.ewgt);
     if (abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE))
