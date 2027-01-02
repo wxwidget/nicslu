@@ -199,7 +199,7 @@ static void run_worker_job(NicsThreadWork *ws, NicsJobType job)
                         int spins = 0;
                         while (__atomic_load_n(&ctx->par_barrier_gen, __ATOMIC_ACQUIRE) < target_gen)
                         {
-                            if (++spins < 512)
+                            if (++spins < 2048)
                             {
 #if defined(__x86_64__) || defined(_M_X64)
                                 __asm__ __volatile__("pause");
@@ -276,7 +276,7 @@ static void run_worker_job(NicsThreadWork *ws, NicsJobType job)
                         int spins = 0;
                         while (__atomic_load_n(&ctx->par_barrier_gen, __ATOMIC_ACQUIRE) < target_gen)
                         {
-                            if (++spins < 512)
+                            if (++spins < 2048)
                             {
 #if defined(__x86_64__) || defined(_M_X64)
                                 __asm__ __volatile__("pause");
@@ -338,33 +338,55 @@ void nics_worker_main_entry(NicsThreadWork *ws)
 
     for (;;)
     {
-        NicsJobType job;
-        pthread_mutex_lock(&ctx->job_mutex);
-        while (ctx->job_gen == last_gen && !ctx->stop_pool)
+        int cur_gen;
+        int spins = 0;
+        for (;;)
         {
-            pthread_cond_wait(&ctx->job_cond, &ctx->job_mutex);
+            cur_gen = __atomic_load_n(&ctx->par_job_gen, __ATOMIC_ACQUIRE);
+            if (cur_gen != last_gen) break;
+            if (++spins < 8192)
+            {
+#if defined(__x86_64__) || defined(_M_X64)
+                __asm__ __volatile__("pause");
+#endif
+            }
+            else
+            {
+#if defined(__linux__)
+                __atomic_fetch_add(&ctx->par_job_waiters, 1, __ATOMIC_SEQ_CST);
+                cur_gen = __atomic_load_n(&ctx->par_job_gen, __ATOMIC_SEQ_CST);
+                if (cur_gen == last_gen)
+                    nics_futex_wait_eq(&ctx->par_job_gen, last_gen);
+                __atomic_fetch_sub(&ctx->par_job_waiters, 1, __ATOMIC_RELAXED);
+                spins = 0;
+#else
+                sched_yield();
+                spins = 0;
+#endif
+            }
         }
-        if (ctx->stop_pool)
-        {
-            pthread_mutex_unlock(&ctx->job_mutex);
+        last_gen = cur_gen;
+
+        if (__atomic_load_n(&ctx->stop_pool, __ATOMIC_ACQUIRE) || ctx->job_type == NICS_JOB_STOP)
             break;
-        }
-        last_gen = ctx->job_gen;
-        job = ctx->job_type;
-        pthread_mutex_unlock(&ctx->job_mutex);
 
-        if (job == NICS_JOB_STOP) break;
+        NicsJobType job = ctx->job_type;
+        int n_act = ctx->workers_active;
 
-        if (ws->tid < ctx->workers_active)
+        if (ws->tid < n_act)
         {
             run_worker_job(ws, job);
         }
 
-        pthread_mutex_lock(&ctx->job_mutex);
-        ctx->workers_finished++;
-        if (ctx->workers_finished >= ctx->pool_size)
-            pthread_cond_signal(&ctx->done_cond);
-        pthread_mutex_unlock(&ctx->job_mutex);
+        /* Every background worker (1..pool_size-1) always checks in so caller sync is race-free */
+        if (__atomic_add_fetch(&ctx->par_done_cnt, 1, __ATOMIC_ACQ_REL) == ctx->pool_size - 1)
+        {
+            __atomic_add_fetch(&ctx->par_done_gen_sig, 1, __ATOMIC_SEQ_CST);
+#if defined(__linux__)
+            if (__atomic_load_n(&ctx->par_done_waiters, __ATOMIC_SEQ_CST) > 0)
+                nics_futex_wake_all(&ctx->par_done_gen_sig);
+#endif
+        }
     }
 }
 
@@ -398,35 +420,39 @@ int NicsLU_CreateThreads(INicsLU inst, int threads)
     ctx->workers = (NicsThreadWork *)nics_calloc(ctx, (size_t)threads, sizeof(NicsThreadWork));
     if (!ctx->workers) return NICS_ERR_OOM;
 
-    pthread_mutex_init(&ctx->job_mutex, NULL);
-    pthread_cond_init(&ctx->job_cond, NULL);
-    pthread_cond_init(&ctx->done_cond, NULL);
     ctx->job_type = NICS_JOB_NONE;
-    ctx->job_gen = 0;
+    ctx->par_job_gen = 0;
+    ctx->par_job_waiters = 0;
+    ctx->par_done_cnt = 0;
+    ctx->par_done_gen_sig = 0;
+    ctx->par_done_waiters = 0;
     ctx->stop_pool = 0;
 
-    for (i = 0; i < threads; ++i)
+    /* Caller thread executes tid == 0 directly; spawn background workers tid = 1..threads-1 */
+    ctx->workers[0].tid = 0;
+    ctx->workers[0].ctx = ctx;
+    ctx->workers[0].handle = pthread_self();
+    nics_arena_init(&ctx->workers[0].arena, 256 * 1024);
+
+    for (i = 1; i < threads; ++i)
     {
         ctx->workers[i].tid = i;
         ctx->workers[i].ctx = ctx;
         nics_arena_init(&ctx->workers[i].arena, 256 * 1024);
         if (pthread_create(&ctx->workers[i].handle, NULL, worker_thread_trampoline, &ctx->workers[i]) != 0)
         {
-            /* Cleanup already-created threads */
             int j;
-            pthread_mutex_lock(&ctx->job_mutex);
-            ctx->stop_pool = 1;
-            pthread_cond_broadcast(&ctx->job_cond);
-            pthread_mutex_unlock(&ctx->job_mutex);
-            for (j = 0; j < i; ++j)
-            {
+            __atomic_store_n(&ctx->stop_pool, 1, __ATOMIC_RELEASE);
+            ctx->job_type = NICS_JOB_STOP;
+            __atomic_add_fetch(&ctx->par_job_gen, 1, __ATOMIC_SEQ_CST);
+#if defined(__linux__)
+            if (i > 1) nics_futex_wake_all(&ctx->par_job_gen);
+#endif
+            for (j = 1; j < i; ++j)
                 pthread_join(ctx->workers[j].handle, NULL);
+            for (j = 0; j < i; ++j)
                 nics_ws_destroy(&ctx->workers[j]);
-            }
             nics_arena_destroy(&ctx->workers[i].arena);
-            pthread_mutex_destroy(&ctx->job_mutex);
-            pthread_cond_destroy(&ctx->job_cond);
-            pthread_cond_destroy(&ctx->done_cond);
             nics_free(ctx, ctx->workers, (size_t)threads * sizeof(NicsThreadWork));
             ctx->workers = NULL;
             ctx->pool_size = 0;
@@ -462,13 +488,14 @@ int NicsLU_SetThreadSchedule(INicsLU inst, _thread_sched_t op, const int param[]
         for (i = 0; i < ctx->pool_size; ++i)
         {
             cpu_set_t set;
+            pthread_t th = (i == 0) ? pthread_self() : ctx->workers[i].handle;
             CPU_ZERO(&set);
             for (j = 0; j < span; ++j)
             {
                 int cpu = (start + i * span + j) % (int)ncpu;
                 CPU_SET(cpu, &set);
             }
-            if (pthread_setaffinity_np(ctx->workers[i].handle, sizeof(set), &set) != 0)
+            if (pthread_setaffinity_np(th, sizeof(set), &set) != 0)
                 return NICS_WARN_THREAD_SCHED;
         }
         return NICS_OK;
@@ -477,6 +504,7 @@ int NicsLU_SetThreadSchedule(INicsLU inst, _thread_sched_t op, const int param[]
     {
         int tid, cnt;
         cpu_set_t set;
+        pthread_t th;
         if (!param) return NICS_WARN_THREAD_SCHED;
         tid = param[0];
         cnt = param[1];
@@ -487,7 +515,8 @@ int NicsLU_SetThreadSchedule(INicsLU inst, _thread_sched_t op, const int param[]
             int cpu = param[2 + j];
             if (cpu >= 0 && cpu < (int)ncpu) CPU_SET(cpu, &set);
         }
-        if (pthread_setaffinity_np(ctx->workers[tid].handle, sizeof(set), &set) != 0)
+        th = (tid == 0) ? pthread_self() : ctx->workers[tid].handle;
+        if (pthread_setaffinity_np(th, sizeof(set), &set) != 0)
             return NICS_WARN_THREAD_SCHED;
         return NICS_OK;
     }
@@ -499,13 +528,18 @@ int NicsLU_SetThreadSchedule(INicsLU inst, _thread_sched_t op, const int param[]
         if (op == THREAD_UNBINDING_ALL)
         {
             for (i = 0; i < ctx->pool_size; ++i)
-                pthread_setaffinity_np(ctx->workers[i].handle, sizeof(set), &set);
+            {
+                pthread_t th = (i == 0) ? pthread_self() : ctx->workers[i].handle;
+                pthread_setaffinity_np(th, sizeof(set), &set);
+            }
         }
         else
         {
+            pthread_t th;
             if (!param || param[0] < 0 || param[0] >= ctx->pool_size)
                 return NICS_WARN_THREAD_SCHED;
-            pthread_setaffinity_np(ctx->workers[param[0]].handle, sizeof(set), &set);
+            th = (param[0] == 0) ? pthread_self() : ctx->workers[param[0]].handle;
+            pthread_setaffinity_np(th, sizeof(set), &set);
         }
         return NICS_OK;
     }
@@ -520,22 +554,18 @@ int NicsLU_DestroyThreads(INicsLU inst)
     if (!ctx) return NICS_ERR_INVALID_HANDLE;
     if (!ctx->threads_created) return NICS_OK;
 
-    pthread_mutex_lock(&ctx->job_mutex);
-    ctx->stop_pool = 1;
+    __atomic_store_n(&ctx->stop_pool, 1, __ATOMIC_RELEASE);
     ctx->job_type = NICS_JOB_STOP;
-    ctx->job_gen++;
-    pthread_cond_broadcast(&ctx->job_cond);
-    pthread_mutex_unlock(&ctx->job_mutex);
+    __atomic_add_fetch(&ctx->par_job_gen, 1, __ATOMIC_SEQ_CST);
+#if defined(__linux__)
+    if (ctx->pool_size > 1 && __atomic_load_n(&ctx->par_job_waiters, __ATOMIC_SEQ_CST) > 0)
+        nics_futex_wake_all(&ctx->par_job_gen);
+#endif
 
-    for (i = 0; i < ctx->pool_size; ++i)
-    {
+    for (i = 1; i < ctx->pool_size; ++i)
         pthread_join(ctx->workers[i].handle, NULL);
+    for (i = 0; i < ctx->pool_size; ++i)
         nics_ws_destroy(&ctx->workers[i]);
-    }
-
-    pthread_mutex_destroy(&ctx->job_mutex);
-    pthread_cond_destroy(&ctx->job_cond);
-    pthread_cond_destroy(&ctx->done_cond);
 
     nics_free(ctx, ctx->workers, (size_t)ctx->pool_size * sizeof(NicsThreadWork));
     ctx->workers = NULL;
@@ -547,10 +577,14 @@ int NicsLU_DestroyThreads(INicsLU inst)
 
 int nics_parallel_dispatch(NicsLUContext *ctx, NicsJobType job)
 {
+    int n_act, target_done = 0;
     if (!ctx->threads_created || ctx->active_threads <= 1)
     {
         return NICS_ERR_NO_THREADS;
     }
+
+    n_act = ctx->active_threads;
+    if (n_act > ctx->pool_size) n_act = ctx->pool_size;
 
     ctx->par_error = NICS_OK;
     ctx->par_next_row = 0;
@@ -559,19 +593,49 @@ int nics_parallel_dispatch(NicsLUContext *ctx, NicsJobType job)
     ctx->par_barrier_cnt = 0;
     ctx->par_barrier_gen = 0;
     ctx->par_barrier_waiters = 0;
-
-    pthread_mutex_lock(&ctx->job_mutex);
-    ctx->workers_active = ctx->active_threads;
-    ctx->workers_finished = 0;
+    ctx->workers_active = n_act;
     ctx->job_type = job;
-    ctx->job_gen++;
-    pthread_cond_broadcast(&ctx->job_cond);
 
-    while (ctx->workers_finished < ctx->pool_size)
+    if (ctx->pool_size > 1)
     {
-        pthread_cond_wait(&ctx->done_cond, &ctx->job_mutex);
+        __atomic_store_n(&ctx->par_done_cnt, 0, __ATOMIC_RELAXED);
+        target_done = __atomic_load_n(&ctx->par_done_gen_sig, __ATOMIC_RELAXED) + 1;
+        __atomic_add_fetch(&ctx->par_job_gen, 1, __ATOMIC_SEQ_CST);
+#if defined(__linux__)
+        if (__atomic_load_n(&ctx->par_job_waiters, __ATOMIC_SEQ_CST) > 0)
+            nics_futex_wake_all(&ctx->par_job_gen);
+#endif
     }
-    pthread_mutex_unlock(&ctx->job_mutex);
+
+    /* Execute tid == 0 directly on the caller thread (no extra wakeup, no oversubscription) */
+    run_worker_job(&ctx->workers[0], job);
+
+    if (ctx->pool_size > 1)
+    {
+        int spins = 0;
+        while (__atomic_load_n(&ctx->par_done_gen_sig, __ATOMIC_ACQUIRE) != target_done)
+        {
+            if (++spins < 4096)
+            {
+#if defined(__x86_64__) || defined(_M_X64)
+                __asm__ __volatile__("pause");
+#endif
+            }
+            else
+            {
+#if defined(__linux__)
+                __atomic_fetch_add(&ctx->par_done_waiters, 1, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&ctx->par_done_gen_sig, __ATOMIC_SEQ_CST) != target_done)
+                    nics_futex_wait_eq(&ctx->par_done_gen_sig, target_done - 1);
+                __atomic_fetch_sub(&ctx->par_done_waiters, 1, __ATOMIC_RELAXED);
+                spins = 0;
+#else
+                sched_yield();
+                spins = 0;
+#endif
+            }
+        }
+    }
 
     return ctx->par_error;
 }

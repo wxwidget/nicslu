@@ -66,7 +66,7 @@ static inline void nics_fast_barrier_wait(volatile int *cnt, volatile int *gen, 
         int spins = 0;
         while (__atomic_load_n(gen, __ATOMIC_ACQUIRE) == g)
         {
-            if (++spins < 512)
+            if (++spins < 2048)
             {
 #if defined(__x86_64__) || defined(_M_X64)
                 __asm__ __volatile__("pause");
@@ -350,17 +350,17 @@ typedef struct NicsLUContext
     size_t mem_tracked;
     size_t factor_mem_bytes;
 
-    /* Multi-threading state */
+    /* Multi-threading state (Caller-is-tid0 lock-free spin-futex pool) */
     int pool_size;
     NicsThreadWork *workers;
-    pthread_mutex_t job_mutex;
-    pthread_cond_t  job_cond;
-    pthread_cond_t  done_cond;
     NicsJobType     job_type;
-    int             job_gen;
     int             workers_active;
-    int             workers_finished;
-    int             stop_pool;
+    _Alignas(64) volatile int par_job_gen;
+    _Alignas(64) volatile int par_job_waiters;
+    _Alignas(64) volatile int par_done_cnt;
+    _Alignas(64) volatile int par_done_gen_sig;
+    _Alignas(64) volatile int par_done_waiters;
+    _Alignas(64) volatile int stop_pool;
 
     /* Shared parallel factorization state */
     const _double_t *par_ax;

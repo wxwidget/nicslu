@@ -1272,13 +1272,15 @@ static int decide_threads(NicsLUContext *ctx, int req_threads, int is_refac)
     {
         size_t nnz_est = is_refac ? (ctx->nnz_l + ctx->nnz_u) : ctx->nnz;
         double fl_est = ctx->stat[3] * (ctx->is_complex ? 4.0 : 1.0);
-        double min_fl = is_refac ? 4.0e6 : 5.0e6;
+        double min_fl = 1.0e6;
         if (ctx->mf_valid && ctx->mf_is_ext && (ctx->nnz_l + ctx->nnz_u) < 400000ULL)
-            min_fl = 2.5e7;
+            min_fl = 1.0e7;
         if (ctx->n > 0 && ctx->stat[3] > 0.0 && (ctx->stat[3] / (double)ctx->n) < 300.0 && ctx->n < 20000)
             min_fl = 6.0e6;
-        if (is_refac && ctx->n < 1500) return 1;
-        if (ctx->et_csr_valid && ctx->n >= 10000U && (ctx->nnz_l + ctx->nnz_u) >= 100000ULL)
+        if (is_refac && ctx->n < 600) return 1;
+        if (ctx->et_csr_valid &&
+            ((ctx->n >= 10000U && (ctx->nnz_l + ctx->nnz_u) >= 100000ULL) ||
+             (ctx->n >= 2000U && (ctx->nnz_l + ctx->nnz_u) >= 35000ULL && ctx->stat[3] >= 5.0e5)))
             return use_t;
         if (fl_est > 0.0 && fl_est < min_fl) return 1;
         if (fl_est <= 0.0 && nnz_est < 60000) return 1;
