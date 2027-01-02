@@ -69,6 +69,18 @@ typedef struct
     _Alignas(64) volatile int     par_err;
     _Alignas(64) volatile int     par_err_slot[2];
     _Alignas(64) volatile _uint_t par_sing;
+    /* Mixed-precision FP32 dense tail state (Wave 8D) */
+    float   *S32;
+    float   *dinv32;
+    float   *solve_tmp32;
+    _uint_t  ld32;
+    int      use_fp32;
+    int      fp32_verified;
+    int      fp32_disabled;
+    double  *ir_r;
+    double  *ir_dx;
+    double  *ir_b;
+
     /* Per-panel pivot broadcast for parallel DLASWP */
     _uint_t  cur_k0, cur_k1;
 } NicsTailDense;
@@ -670,6 +682,634 @@ static int td_assemble_row(NicsLUContext *ctx, NicsTailDense *td, NicsThreadWork
 }
 
 /* ============================================================================
+ * Mixed-Precision FP32 Dense Kernels (AVX-512F ZMM 6x48 SGEMM, STRSM, Panel,
+ * SLASWP, and FP64-Accumulated Schur Complement Assembly)
+ * ============================================================================ */
+
+#ifdef NICS_TD_CAN_AVX512
+__attribute__((target("avx512f,fma")))
+static inline void td32_sgemm_6x48_zmm(
+    float * __restrict C, size_t ldc,
+    const float * __restrict A, size_t lda,
+    const float * __restrict B, size_t ldb,
+    _uint_t klen)
+{
+    float *c0 = C, *c1 = c0 + ldc, *c2 = c1 + ldc;
+    float *c3 = c2 + ldc, *c4 = c3 + ldc, *c5 = c4 + ldc;
+    __m512 t00 = _mm512_loadu_ps(c0), t01 = _mm512_loadu_ps(c0 + 16), t02 = _mm512_loadu_ps(c0 + 32);
+    __m512 t10 = _mm512_loadu_ps(c1), t11 = _mm512_loadu_ps(c1 + 16), t12 = _mm512_loadu_ps(c1 + 32);
+    __m512 t20 = _mm512_loadu_ps(c2), t21 = _mm512_loadu_ps(c2 + 16), t22 = _mm512_loadu_ps(c2 + 32);
+    __m512 t30 = _mm512_loadu_ps(c3), t31 = _mm512_loadu_ps(c3 + 16), t32 = _mm512_loadu_ps(c3 + 32);
+    __m512 t40 = _mm512_loadu_ps(c4), t41 = _mm512_loadu_ps(c4 + 16), t42 = _mm512_loadu_ps(c4 + 32);
+    __m512 t50 = _mm512_loadu_ps(c5), t51 = _mm512_loadu_ps(c5 + 16), t52 = _mm512_loadu_ps(c5 + 32);
+    const float *a0 = A, *a1 = a0 + lda, *a2 = a1 + lda;
+    const float *a3 = a2 + lda, *a4 = a3 + lda, *a5 = a4 + lda;
+    for (_uint_t k = 0; k < klen; ++k)
+    {
+        const float *bk = B + (size_t)k * ldb;
+        __m512 b0 = _mm512_loadu_ps(bk);
+        __m512 b1 = _mm512_loadu_ps(bk + 16);
+        __m512 b2 = _mm512_loadu_ps(bk + 32);
+        __m512 av;
+        av = _mm512_set1_ps(a0[k]); t00 = _mm512_fnmadd_ps(av, b0, t00); t01 = _mm512_fnmadd_ps(av, b1, t01); t02 = _mm512_fnmadd_ps(av, b2, t02);
+        av = _mm512_set1_ps(a1[k]); t10 = _mm512_fnmadd_ps(av, b0, t10); t11 = _mm512_fnmadd_ps(av, b1, t11); t12 = _mm512_fnmadd_ps(av, b2, t12);
+        av = _mm512_set1_ps(a2[k]); t20 = _mm512_fnmadd_ps(av, b0, t20); t21 = _mm512_fnmadd_ps(av, b1, t21); t22 = _mm512_fnmadd_ps(av, b2, t22);
+        av = _mm512_set1_ps(a3[k]); t30 = _mm512_fnmadd_ps(av, b0, t30); t31 = _mm512_fnmadd_ps(av, b1, t31); t32 = _mm512_fnmadd_ps(av, b2, t32);
+        av = _mm512_set1_ps(a4[k]); t40 = _mm512_fnmadd_ps(av, b0, t40); t41 = _mm512_fnmadd_ps(av, b1, t41); t42 = _mm512_fnmadd_ps(av, b2, t42);
+        av = _mm512_set1_ps(a5[k]); t50 = _mm512_fnmadd_ps(av, b0, t50); t51 = _mm512_fnmadd_ps(av, b1, t51); t52 = _mm512_fnmadd_ps(av, b2, t52);
+    }
+    _mm512_storeu_ps(c0, t00); _mm512_storeu_ps(c0 + 16, t01); _mm512_storeu_ps(c0 + 32, t02);
+    _mm512_storeu_ps(c1, t10); _mm512_storeu_ps(c1 + 16, t11); _mm512_storeu_ps(c1 + 32, t12);
+    _mm512_storeu_ps(c2, t20); _mm512_storeu_ps(c2 + 16, t21); _mm512_storeu_ps(c2 + 32, t22);
+    _mm512_storeu_ps(c3, t30); _mm512_storeu_ps(c3 + 16, t31); _mm512_storeu_ps(c3 + 32, t32);
+    _mm512_storeu_ps(c4, t40); _mm512_storeu_ps(c4 + 16, t41); _mm512_storeu_ps(c4 + 32, t42);
+    _mm512_storeu_ps(c5, t50); _mm512_storeu_ps(c5 + 16, t51); _mm512_storeu_ps(c5 + 32, t52);
+}
+
+__attribute__((target("avx512f,fma")))
+static void td32_sgemm_sub_avx512(
+    float * __restrict C, size_t ldc,
+    const float * __restrict A, size_t lda,
+    const float * __restrict B, size_t ldb,
+    _uint_t i0, _uint_t i1, _uint_t j0, _uint_t j1, _uint_t klen)
+{
+    const _uint_t NC = 384U;
+    for (_uint_t jj = j0; jj < j1; jj += NC)
+    {
+        _uint_t je = (jj + NC > j1) ? j1 : (jj + NC);
+        _uint_t i = i0;
+        for (; i + 5 < i1; i += 6)
+        {
+            _uint_t j = jj;
+            for (; j + 47 < je; j += 48)
+                td32_sgemm_6x48_zmm(C + (size_t)i * ldc + j, ldc, A + (size_t)i * lda, lda, B + j, ldb, klen);
+            for (; j + 31 < je; j += 32)
+            {
+                float *c0 = C + (size_t)i * ldc + j, *c1 = c0 + ldc, *c2 = c1 + ldc;
+                float *c3 = c2 + ldc, *c4 = c3 + ldc, *c5 = c4 + ldc;
+                __m512 t00 = _mm512_loadu_ps(c0), t01 = _mm512_loadu_ps(c0 + 16);
+                __m512 t10 = _mm512_loadu_ps(c1), t11 = _mm512_loadu_ps(c1 + 16);
+                __m512 t20 = _mm512_loadu_ps(c2), t21 = _mm512_loadu_ps(c2 + 16);
+                __m512 t30 = _mm512_loadu_ps(c3), t31 = _mm512_loadu_ps(c3 + 16);
+                __m512 t40 = _mm512_loadu_ps(c4), t41 = _mm512_loadu_ps(c4 + 16);
+                __m512 t50 = _mm512_loadu_ps(c5), t51 = _mm512_loadu_ps(c5 + 16);
+                const float *a0 = A + (size_t)i * lda, *a1 = a0 + lda, *a2 = a1 + lda;
+                const float *a3 = a2 + lda, *a4 = a3 + lda, *a5 = a4 + lda;
+                for (_uint_t k = 0; k < klen; ++k)
+                {
+                    const float *bk = B + (size_t)k * ldb + j;
+                    __m512 b0 = _mm512_loadu_ps(bk), b1 = _mm512_loadu_ps(bk + 16);
+                    __m512 av;
+                    av = _mm512_set1_ps(a0[k]); t00 = _mm512_fnmadd_ps(av, b0, t00); t01 = _mm512_fnmadd_ps(av, b1, t01);
+                    av = _mm512_set1_ps(a1[k]); t10 = _mm512_fnmadd_ps(av, b0, t10); t11 = _mm512_fnmadd_ps(av, b1, t11);
+                    av = _mm512_set1_ps(a2[k]); t20 = _mm512_fnmadd_ps(av, b0, t20); t21 = _mm512_fnmadd_ps(av, b1, t21);
+                    av = _mm512_set1_ps(a3[k]); t30 = _mm512_fnmadd_ps(av, b0, t30); t31 = _mm512_fnmadd_ps(av, b1, t31);
+                    av = _mm512_set1_ps(a4[k]); t40 = _mm512_fnmadd_ps(av, b0, t40); t41 = _mm512_fnmadd_ps(av, b1, t41);
+                    av = _mm512_set1_ps(a5[k]); t50 = _mm512_fnmadd_ps(av, b0, t50); t51 = _mm512_fnmadd_ps(av, b1, t51);
+                }
+                _mm512_storeu_ps(c0, t00); _mm512_storeu_ps(c0 + 16, t01);
+                _mm512_storeu_ps(c1, t10); _mm512_storeu_ps(c1 + 16, t11);
+                _mm512_storeu_ps(c2, t20); _mm512_storeu_ps(c2 + 16, t21);
+                _mm512_storeu_ps(c3, t30); _mm512_storeu_ps(c3 + 16, t31);
+                _mm512_storeu_ps(c4, t40); _mm512_storeu_ps(c4 + 16, t41);
+                _mm512_storeu_ps(c5, t50); _mm512_storeu_ps(c5 + 16, t51);
+            }
+            for (; j + 15 < je; j += 16)
+            {
+                float *c0 = C + (size_t)i * ldc + j, *c1 = c0 + ldc, *c2 = c1 + ldc;
+                float *c3 = c2 + ldc, *c4 = c3 + ldc, *c5 = c4 + ldc;
+                __m512 t0 = _mm512_loadu_ps(c0), t1 = _mm512_loadu_ps(c1), t2 = _mm512_loadu_ps(c2);
+                __m512 t3 = _mm512_loadu_ps(c3), t4 = _mm512_loadu_ps(c4), t5 = _mm512_loadu_ps(c5);
+                const float *a0 = A + (size_t)i * lda, *a1 = a0 + lda, *a2 = a1 + lda;
+                const float *a3 = a2 + lda, *a4 = a3 + lda, *a5 = a4 + lda;
+                for (_uint_t k = 0; k < klen; ++k)
+                {
+                    __m512 bv = _mm512_loadu_ps(B + (size_t)k * ldb + j);
+                    t0 = _mm512_fnmadd_ps(_mm512_set1_ps(a0[k]), bv, t0);
+                    t1 = _mm512_fnmadd_ps(_mm512_set1_ps(a1[k]), bv, t1);
+                    t2 = _mm512_fnmadd_ps(_mm512_set1_ps(a2[k]), bv, t2);
+                    t3 = _mm512_fnmadd_ps(_mm512_set1_ps(a3[k]), bv, t3);
+                    t4 = _mm512_fnmadd_ps(_mm512_set1_ps(a4[k]), bv, t4);
+                    t5 = _mm512_fnmadd_ps(_mm512_set1_ps(a5[k]), bv, t5);
+                }
+                _mm512_storeu_ps(c0, t0); _mm512_storeu_ps(c1, t1); _mm512_storeu_ps(c2, t2);
+                _mm512_storeu_ps(c3, t3); _mm512_storeu_ps(c4, t4); _mm512_storeu_ps(c5, t5);
+            }
+            for (; j < je; ++j)
+            {
+                for (_uint_t r = 0; r < 6; ++r)
+                {
+                    float acc = C[(size_t)(i + r) * ldc + j];
+                    const float *ar = A + (size_t)(i + r) * lda;
+                    for (_uint_t k = 0; k < klen; ++k) acc -= ar[k] * B[(size_t)k * ldb + j];
+                    C[(size_t)(i + r) * ldc + j] = acc;
+                }
+            }
+        }
+        for (; i < i1; ++i)
+        {
+            float *ci = C + (size_t)i * ldc;
+            const float *ai = A + (size_t)i * lda;
+            _uint_t j = jj;
+            for (; j + 31 < je; j += 32)
+            {
+                __m512 t0 = _mm512_loadu_ps(ci + j), t1 = _mm512_loadu_ps(ci + j + 16);
+                for (_uint_t k = 0; k < klen; ++k)
+                {
+                    __m512 av = _mm512_set1_ps(ai[k]);
+                    const float *bk = B + (size_t)k * ldb + j;
+                    t0 = _mm512_fnmadd_ps(av, _mm512_loadu_ps(bk), t0);
+                    t1 = _mm512_fnmadd_ps(av, _mm512_loadu_ps(bk + 16), t1);
+                }
+                _mm512_storeu_ps(ci + j, t0); _mm512_storeu_ps(ci + j + 16, t1);
+            }
+            for (; j + 15 < je; j += 16)
+            {
+                __m512 t0 = _mm512_loadu_ps(ci + j);
+                for (_uint_t k = 0; k < klen; ++k)
+                    t0 = _mm512_fnmadd_ps(_mm512_set1_ps(ai[k]), _mm512_loadu_ps(B + (size_t)k * ldb + j), t0);
+                _mm512_storeu_ps(ci + j, t0);
+            }
+            for (; j < je; ++j)
+            {
+                float acc = ci[j];
+                for (_uint_t k = 0; k < klen; ++k) acc -= ai[k] * B[(size_t)k * ldb + j];
+                ci[j] = acc;
+            }
+        }
+    }
+}
+
+__attribute__((target("avx512f,fma")))
+static void td32_strsm_u_avx512(float *S, size_t ld, _uint_t k0, _uint_t kb, _uint_t c0, _uint_t c1)
+{
+    for (_uint_t i = 1; i < kb; ++i)
+    {
+        float *sr = S + (size_t)(k0 + i) * ld;
+        _uint_t j = c0;
+        for (; j + 31 < c1; j += 32)
+        {
+            __m512 t0 = _mm512_loadu_ps(sr + j), t1 = _mm512_loadu_ps(sr + j + 16);
+            for (_uint_t p = 0; p < i; ++p)
+            {
+                __m512 lv = _mm512_set1_ps(sr[k0 + p]);
+                const float *sp = S + (size_t)(k0 + p) * ld + j;
+                t0 = _mm512_fnmadd_ps(lv, _mm512_loadu_ps(sp), t0);
+                t1 = _mm512_fnmadd_ps(lv, _mm512_loadu_ps(sp + 16), t1);
+            }
+            _mm512_storeu_ps(sr + j, t0);
+            _mm512_storeu_ps(sr + j + 16, t1);
+        }
+        for (; j + 15 < c1; j += 16)
+        {
+            __m512 t0 = _mm512_loadu_ps(sr + j);
+            for (_uint_t p = 0; p < i; ++p)
+                t0 = _mm512_fnmadd_ps(_mm512_set1_ps(sr[k0 + p]), _mm512_loadu_ps(S + (size_t)(k0 + p) * ld + j), t0);
+            _mm512_storeu_ps(sr + j, t0);
+        }
+        for (; j < c1; ++j)
+        {
+            float acc = sr[j];
+            for (_uint_t p = 0; p < i; ++p) acc -= sr[k0 + p] * S[(size_t)(k0 + p) * ld + j];
+            sr[j] = acc;
+        }
+    }
+}
+
+__attribute__((target("avx512f,fma")))
+static int td32_factor_panel_piv_avx512(NicsLUContext *ctx, NicsTailDense *td, _uint_t k0, _uint_t k1, _uint_t *sing_row)
+{
+    float *S = td->S32;
+    _uint_t K = td->K, ld = td->ld32;
+    _uint_t next_piv = k0;
+    float next_max = 0.0f;
+
+    for (_uint_t r = k0; r < K; ++r)
+    {
+        float v = fabsf(S[(size_t)r * ld + k0]);
+        if (v > next_max) { next_max = v; next_piv = r; }
+    }
+
+    for (_uint_t k = k0; k < k1; ++k)
+    {
+        _uint_t piv_r = next_piv;
+        float max_a = next_max;
+        td->piv_loc[k] = piv_r;
+        if (!isfinite(max_a) || max_a < 1e-25f)
+        {
+            *sing_row = ctx->row_perm[td->s0 + k];
+            return NICS_ERR_ABNORMAL_VAL;
+        }
+        if (piv_r != k)
+        {
+            float *rk = S + (size_t)k * ld;
+            float *rp = S + (size_t)piv_r * ld;
+            for (_uint_t c = k0; c < k1; ++c)
+            {
+                float tmp = rk[c]; rk[c] = rp[c]; rp[c] = tmp;
+            }
+        }
+        float piv = S[(size_t)k * ld + k];
+        float inv = 1.0f / piv;
+        if (!isfinite(inv))
+        {
+            *sing_row = ctx->row_perm[td->s0 + k];
+            return NICS_ERR_ABNORMAL_VAL;
+        }
+        td->dinv32[k] = inv;
+
+        _uint_t c0 = k + 1;
+        if (c0 >= k1)
+        {
+            for (_uint_t r = k + 1; r < K; ++r)
+                S[(size_t)r * ld + k] *= inv;
+            continue;
+        }
+
+        _uint_t rem = k1 - c0;
+        next_piv = k + 1;
+        next_max = -1.0f;
+
+        const float * __restrict sk = S + (size_t)k * ld + c0;
+        __m512 p[4];
+        __mmask16 mk[4];
+        _uint_t nv = (rem + 15U) >> 4;
+        if (nv > 4U) nv = 4U;
+        for (_uint_t v = 0; v < nv; ++v)
+        {
+            _uint_t off = v << 4;
+            _uint_t left = rem - off;
+            mk[v] = (left >= 16U) ? (__mmask16)0xFFFFU : (__mmask16)((1U << left) - 1U);
+            p[v] = _mm512_maskz_loadu_ps(mk[v], sk + off);
+        }
+
+        if (rem <= 64U)
+        {
+            for (_uint_t r = k + 1; r < K; ++r)
+            {
+                float * __restrict sr = S + (size_t)r * ld;
+                float lval = sr[k] * inv;
+                sr[k] = lval;
+                float * __restrict sc = sr + c0;
+                if (lval != 0.0f)
+                {
+                    __m512 lv = _mm512_set1_ps(lval);
+                    for (_uint_t v = 0; v < nv; ++v)
+                    {
+                        _uint_t off = v << 4;
+                        __m512 tv = _mm512_maskz_loadu_ps(mk[v], sc + off);
+                        tv = _mm512_fnmadd_ps(lv, p[v], tv);
+                        _mm512_mask_storeu_ps(sc + off, mk[v], tv);
+                    }
+                }
+                float av = fabsf(sc[0]);
+                if (av > next_max) { next_max = av; next_piv = r; }
+            }
+        }
+        else
+        {
+            for (_uint_t r = k + 1; r < K; ++r)
+            {
+                float * __restrict sr = S + (size_t)r * ld;
+                float lval = sr[k] * inv;
+                sr[k] = lval;
+                if (lval != 0.0f)
+                {
+                    const float * __restrict skf = S + (size_t)k * ld;
+                    for (_uint_t c = c0; c < k1; ++c)
+                        sr[c] -= lval * skf[c];
+                }
+                float av = fabsf(sr[c0]);
+                if (av > next_max) { next_max = av; next_piv = r; }
+            }
+        }
+    }
+    return NICS_OK;
+}
+
+__attribute__((target("avx512f,fma")))
+static void td32_slaswp_cols_avx512(float *S, size_t ld, const _uint_t *piv_loc, _uint_t k0, _uint_t k1, _uint_t c0, _uint_t c1)
+{
+    _uint_t len = c1 - c0;
+    for (_uint_t k = k0; k < k1; ++k)
+    {
+        _uint_t piv_r = piv_loc[k];
+        if (piv_r == k) continue;
+        float * __restrict rk = S + (size_t)k * ld + c0;
+        float * __restrict rp = S + (size_t)piv_r * ld + c0;
+        _uint_t j = 0;
+        for (; j + 15 < len; j += 16)
+        {
+            __m512 a = _mm512_loadu_ps(rk + j);
+            __m512 b = _mm512_loadu_ps(rp + j);
+            _mm512_storeu_ps(rk + j, b);
+            _mm512_storeu_ps(rp + j, a);
+        }
+        for (; j < len; ++j)
+        {
+            float tmp = rk[j]; rk[j] = rp[j]; rp[j] = tmp;
+        }
+    }
+}
+#endif
+
+static void td32_sgemm_sub(
+    float * __restrict C, size_t ldc,
+    const float * __restrict A, size_t lda,
+    const float * __restrict B, size_t ldb,
+    _uint_t i0, _uint_t i1, _uint_t j0, _uint_t j1, _uint_t klen)
+{
+    if (i0 >= i1 || j0 >= j1 || klen == 0) return;
+#ifdef NICS_TD_CAN_AVX512
+    if (td_use_avx512f())
+    {
+        td32_sgemm_sub_avx512(C, ldc, A, lda, B, ldb, i0, i1, j0, j1, klen);
+        return;
+    }
+#endif
+    for (_uint_t i = i0; i < i1; ++i)
+    {
+        float *ci = C + (size_t)i * ldc;
+        const float *ai = A + (size_t)i * lda;
+        for (_uint_t k = 0; k < klen; ++k)
+        {
+            float av = ai[k];
+            if (av == 0.0f) continue;
+            const float *bk = B + (size_t)k * ldb;
+            _uint_t j = j0;
+#ifdef NICS_TD_CAN_AVX2
+            __m256 avv = _mm256_set1_ps(av);
+            for (; j + 15 < j1; j += 16)
+            {
+                __m256 c0 = _mm256_loadu_ps(ci + j);
+                __m256 c1 = _mm256_loadu_ps(ci + j + 8);
+                c0 = _mm256_fnmadd_ps(avv, _mm256_loadu_ps(bk + j), c0);
+                c1 = _mm256_fnmadd_ps(avv, _mm256_loadu_ps(bk + j + 8), c1);
+                _mm256_storeu_ps(ci + j, c0);
+                _mm256_storeu_ps(ci + j + 8, c1);
+            }
+#endif
+            for (; j < j1; ++j) ci[j] -= av * bk[j];
+        }
+    }
+}
+
+static void td32_strsm_u(float *S, size_t ld, _uint_t k0, _uint_t kb, _uint_t c0, _uint_t c1)
+{
+    if (c0 >= c1 || kb <= 1) return;
+#ifdef NICS_TD_CAN_AVX512
+    if (td_use_avx512f())
+    {
+        td32_strsm_u_avx512(S, ld, k0, kb, c0, c1);
+        return;
+    }
+#endif
+    for (_uint_t i = 1; i < kb; ++i)
+    {
+        float *sr = S + (size_t)(k0 + i) * ld;
+        for (_uint_t p = 0; p < i; ++p)
+        {
+            float lv = sr[k0 + p];
+            if (lv == 0.0f) continue;
+            const float *sp = S + (size_t)(k0 + p) * ld;
+            _uint_t j = c0;
+#ifdef NICS_TD_CAN_AVX2
+            __m256 lvv = _mm256_set1_ps(lv);
+            for (; j + 7 < c1; j += 8)
+            {
+                __m256 t = _mm256_loadu_ps(sr + j);
+                t = _mm256_fnmadd_ps(lvv, _mm256_loadu_ps(sp + j), t);
+                _mm256_storeu_ps(sr + j, t);
+            }
+#endif
+            for (; j < c1; ++j) sr[j] -= lv * sp[j];
+        }
+    }
+}
+
+static int td32_factor_panel_piv(NicsLUContext *ctx, NicsTailDense *td, _uint_t k0, _uint_t k1, _uint_t *sing_row)
+{
+#ifdef NICS_TD_CAN_AVX512
+    if (td_use_avx512f() && (k1 - k0) <= 64U)
+        return td32_factor_panel_piv_avx512(ctx, td, k0, k1, sing_row);
+#endif
+    float *S = td->S32;
+    _uint_t K = td->K, ld = td->ld32;
+    for (_uint_t k = k0; k < k1; ++k)
+    {
+        _uint_t piv_r = k;
+        float max_a = fabsf(S[(size_t)k * ld + k]);
+        for (_uint_t r = k + 1; r < K; ++r)
+        {
+            float v = fabsf(S[(size_t)r * ld + k]);
+            if (v > max_a) { max_a = v; piv_r = r; }
+        }
+        td->piv_loc[k] = piv_r;
+        if (!isfinite(max_a) || max_a < 1e-25f)
+        {
+            *sing_row = ctx->row_perm[td->s0 + k];
+            return NICS_ERR_ABNORMAL_VAL;
+        }
+        if (piv_r != k)
+        {
+            float *rk = S + (size_t)k * ld;
+            float *rp = S + (size_t)piv_r * ld;
+            for (_uint_t c = k0; c < k1; ++c)
+            {
+                float tmp = rk[c]; rk[c] = rp[c]; rp[c] = tmp;
+            }
+        }
+        float piv = S[(size_t)k * ld + k];
+        float inv = 1.0f / piv;
+        if (!isfinite(inv))
+        {
+            *sing_row = ctx->row_perm[td->s0 + k];
+            return NICS_ERR_ABNORMAL_VAL;
+        }
+        td->dinv32[k] = inv;
+        for (_uint_t r = k + 1; r < K; ++r)
+        {
+            float *sr = S + (size_t)r * ld;
+            float lval = sr[k] * inv;
+            sr[k] = lval;
+            if (lval != 0.0f)
+            {
+                const float *sk = S + (size_t)k * ld;
+                for (_uint_t c = k + 1; c < k1; ++c)
+                    sr[c] -= lval * sk[c];
+            }
+        }
+    }
+    return NICS_OK;
+}
+
+static void td32_slaswp_cols(NicsTailDense *td, _uint_t k0, _uint_t k1, _uint_t c0, _uint_t c1)
+{
+    float *S = td->S32;
+    _uint_t ld = td->ld32;
+    if (c0 >= c1) return;
+#ifdef NICS_TD_CAN_AVX512
+    if (td_use_avx512f())
+    {
+        td32_slaswp_cols_avx512(S, ld, td->piv_loc, k0, k1, c0, c1);
+        return;
+    }
+#endif
+    for (_uint_t k = k0; k < k1; ++k)
+    {
+        _uint_t piv_r = td->piv_loc[k];
+        if (piv_r == k) continue;
+        float *rk = S + (size_t)k * ld + c0;
+        float *rp = S + (size_t)piv_r * ld + c0;
+        _uint_t len = c1 - c0;
+        for (_uint_t j = 0; j < len; ++j)
+        {
+            float tmp = rk[j]; rk[j] = rp[j]; rp[j] = tmp;
+        }
+    }
+}
+
+/* Assemble Schur row r in full FP64 using ws->w_real[s0..n) as zero-alloc row accumulator,
+ * validate finiteness and FP32 range, then narrow to S32[r, 0..K). */
+static int td32_assemble_row(NicsLUContext *ctx, NicsTailDense *td, NicsThreadWork *ws, const _double_t *ax, _uint_t r)
+{
+    _uint_t s0 = td->s0, K = td->K, ld32 = td->ld32;
+    _uint_t k = s0 + r;
+    double * __restrict w = ws->w_real;
+    double * __restrict drow = w + s0;
+    float * __restrict S32row = td->S32 + (size_t)r * ld32;
+    const _uint_t * __restrict l_ap = ctx->lu_l_ap;
+    const _uint_t * __restrict l_ai = ctx->lu_l_ai;
+    _double_t * __restrict l_ax = ctx->lu_l_ax;
+    const _uint_t * __restrict u_ap = ctx->lu_u_ap;
+    const _uint_t * __restrict u_ai = ctx->lu_u_ai;
+    const _double_t * __restrict u_ax = ctx->lu_u_ax;
+    const _double_t * __restrict dinv = ctx->diag_inv;
+    const _uint_t * __restrict b_ap = ctx->b_ap;
+    const _uint_t * __restrict b_ai = ctx->b_ai;
+    const _uint_t * __restrict b_step = ctx->b_step;
+    const size_t  * __restrict b_map = ctx->b_map;
+    const _uint_t * __restrict col_to_step = ctx->col_to_step;
+    const _int_t  * __restrict row_to_sn = ctx->row_to_sn;
+    const NicsSupernode *sns = ctx->sns;
+    const _uint_t * __restrict u_s0_pos = td->u_s0_pos;
+    const _uint_t * __restrict sn_s0_pos = td->sn_s0_pos;
+    const _double_t * __restrict rscale = ctx->row_scale;
+    const _double_t * __restrict cscale = ctx->col_scale;
+    const int has_scale = ctx->has_static_scale;
+    double rs = (has_scale && rscale) ? rscale[ctx->row_perm[k]] : 1.0;
+
+    memset(drow, 0, (size_t)K * sizeof(double));
+
+    for (_uint_t p = b_ap[k]; p < b_ap[k + 1]; ++p)
+    {
+        _uint_t orig_c = b_ai[p];
+        _uint_t sc = b_step ? b_step[p] : col_to_step[orig_c];
+        double val = ax[b_map[p]];
+        if (has_scale)
+        {
+            double cs = cscale ? cscale[orig_c] : 1.0;
+            val = rs * val * cs;
+        }
+        if (sc < s0) w[sc] = val;
+        else drow[sc - s0] = val;
+    }
+
+    _uint_t p = l_ap[k], le = l_ap[k + 1];
+    while (p < le)
+    {
+        _uint_t j = l_ai[p];
+        if (j >= s0) break;
+        _int_t sid = row_to_sn ? row_to_sn[j] : -1;
+        if (sid >= 0 && sns && (_uint_t)sid < td->sn_s0_cnt)
+        {
+            const NicsSupernode *sn = &sns[sid];
+            _uint_t sn0 = sn->start, bs = sn->size, m = sn->col_cnt;
+            _uint_t tri_stride = sn->tri_stride, stride = sn->stride;
+            const double * __restrict tri = sn->tri;
+            const double * __restrict up = sn->u_panel;
+            const _uint_t * __restrict cols = sn->cols;
+            double * __restrict ws0 = w + sn0;
+            _uint_t * __restrict rows_b = ws->sn_rows_buf;
+            double  * __restrict lvals_b = ws->sn_lval_buf;
+            _uint_t nb = 0;
+            while (p < le && l_ai[p] < s0 && row_to_sn[l_ai[p]] == sid)
+            {
+                _uint_t jj = l_ai[p];
+                _uint_t rj = jj - sn0;
+                double wjj = ws0[rj];
+                ws0[rj] = 0.0;
+                double lkj = wjj * dinv[jj];
+                l_ax[p] = lkj;
+                if (lkj != 0.0)
+                {
+                    const double * __restrict tr = tri + (size_t)rj * tri_stride;
+                    for (_uint_t c = rj + 1; c < bs; ++c) ws0[c] -= lkj * tr[c];
+                    rows_b[nb] = rj;
+                    lvals_b[nb] = lkj;
+                    nb++;
+                }
+                p++;
+            }
+            if (nb > 0 && m > 0)
+            {
+                _uint_t qt = sn_s0_pos[sid];
+                for (_uint_t b = 0; b < nb; ++b)
+                {
+                    double lv = lvals_b[b];
+                    const double * __restrict ub = up + (size_t)rows_b[b] * stride;
+                    for (_uint_t q = 0; q < qt; ++q)
+                        w[cols[q]] -= lv * ub[q];
+                }
+                _uint_t b = 0;
+                for (; b + 3 < nb; b += 4)
+                {
+                    double l0 = lvals_b[b], l1 = lvals_b[b + 1], l2 = lvals_b[b + 2], l3 = lvals_b[b + 3];
+                    const double * __restrict u0 = up + (size_t)rows_b[b]     * stride;
+                    const double * __restrict u1 = up + (size_t)rows_b[b + 1] * stride;
+                    const double * __restrict u2 = up + (size_t)rows_b[b + 2] * stride;
+                    const double * __restrict u3 = up + (size_t)rows_b[b + 3] * stride;
+                    for (_uint_t q = qt; q < m; ++q)
+                        drow[cols[q] - s0] -= (l0 * u0[q] + l1 * u1[q]) + (l2 * u2[q] + l3 * u3[q]);
+                }
+                for (; b < nb; ++b)
+                {
+                    double lv = lvals_b[b];
+                    const double * __restrict ub = up + (size_t)rows_b[b] * stride;
+                    for (_uint_t q = qt; q < m; ++q)
+                        drow[cols[q] - s0] -= lv * ub[q];
+                }
+            }
+        }
+        else
+        {
+            double wj = w[j];
+            w[j] = 0.0;
+            double lkj = wj * dinv[j];
+            l_ax[p] = lkj;
+            if (lkj != 0.0)
+            {
+                _uint_t ujs = u_ap[j] + 1, ujt = u_s0_pos[j], uje = u_ap[j + 1];
+                for (_uint_t q = ujs; q < ujt; ++q)
+                    w[u_ai[q]] -= lkj * u_ax[q];
+                for (_uint_t q = ujt; q < uje; ++q)
+                    drow[u_ai[q] - s0] -= lkj * u_ax[q];
+            }
+            p++;
+        }
+    }
+
+    for (_uint_t c = 0; c < K; ++c)
+    {
+        double v = drow[c];
+        if (!isfinite(v) || fabs(v) > 1e30)
+            return NICS_ERR_ABNORMAL_VAL;
+        S32row[c] = (float)v;
+    }
+    return NICS_OK;
+}
+
+/* ============================================================================
  * Build / Free / Factor / Worker / Solve / Sync
  * ============================================================================ */
 
@@ -685,10 +1325,42 @@ void nics_td_free(NicsLUContext *ctx)
     free(td->pref_lv_rows);
     free(td->u_s0_pos);
     free(td->sn_s0_pos);
+    free(td->S32);
+    free(td->dinv32);
+    free(td->solve_tmp32);
+    free(td->ir_r);
+    free(td->ir_dx);
+    free(td->ir_b);
     free(td);
     ctx->tail_dense = NULL;
     ctx->tail_dense_valid = 0;
     ctx->tail_dense_dirty = 0;
+}
+
+static int td32_ensure_bufs(NicsTailDense *td)
+{
+    if (td->S32 && td->dinv32 && td->solve_tmp32) return NICS_OK;
+    _uint_t K = td->K, ld32 = (K + 15U) & ~15U;
+    void *pS = NULL, *pt = NULL;
+    if (!td->S32)
+    {
+        if (posix_memalign(&pS, 64, (size_t)K * (size_t)ld32 * sizeof(float)) != 0)
+            return NICS_ERR_OOM;
+        td->S32 = (float *)pS;
+    }
+    if (!td->solve_tmp32)
+    {
+        if (posix_memalign(&pt, 64, (size_t)ld32 * sizeof(float)) != 0)
+            return NICS_ERR_OOM;
+        td->solve_tmp32 = (float *)pt;
+    }
+    if (!td->dinv32)
+    {
+        td->dinv32 = (float *)malloc((size_t)K * sizeof(float));
+        if (!td->dinv32) return NICS_ERR_OOM;
+    }
+    td->ld32 = ld32;
+    return NICS_OK;
 }
 
 int nics_td_build(NicsLUContext *ctx)
@@ -908,12 +1580,16 @@ static void td_run_phase1_row_range(NicsLUContext *ctx, NicsTailDense *td, NicsT
     if (tid == 0) ctx->par_need_wait = 0;
 }
 
+static int td32_verify_probe(NicsLUContext *ctx, NicsTailDense *td, const _double_t *ax);
+
 void nics_td_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws)
 {
     NicsTailDense *td = (NicsTailDense *)ctx->tail_dense;
     int tid = ws->tid, nth = (int)td->n_act;
-    _uint_t n = td->n, K = td->K, ld = td->ld;
+    _uint_t n = td->n, K = td->K, ld = td->ld, ld32 = td->ld32;
     double *S = td->S;
+    float *S32 = td->S32;
+    int use_fp32 = td->use_fp32;
     int ep = 1;
 
     if (nics_ws_ensure(ws, n, 0) != NICS_OK)
@@ -938,22 +1614,45 @@ void nics_td_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws)
     if (tid == 0) __atomic_store_n(&td->tile_next, 0, __ATOMIC_RELAXED);
     td_barrier(td, nth);
 
-    for (;;)
+    if (use_fp32)
     {
-        _uint_t r0 = __atomic_fetch_add(&td->tile_next, 8U, __ATOMIC_RELAXED);
-        if (r0 >= K) break;
-        _uint_t r1 = (r0 + 8U > K) ? K : (r0 + 8U);
-        for (_uint_t r = r0; r < r1; ++r)
-            td_assemble_row(ctx, td, ws, td->ax, r);
+        for (;;)
+        {
+            _uint_t r0 = __atomic_fetch_add(&td->tile_next, 8U, __ATOMIC_RELAXED);
+            if (r0 >= K) break;
+            if (__atomic_load_n(&td->par_err_slot[ep], __ATOMIC_RELAXED) != NICS_OK) break;
+            _uint_t r1 = (r0 + 8U > K) ? K : (r0 + 8U);
+            for (_uint_t r = r0; r < r1; ++r)
+            {
+                int rc = td32_assemble_row(ctx, td, ws, td->ax, r);
+                if (rc != NICS_OK)
+                {
+                    int exp = NICS_OK;
+                    __atomic_compare_exchange_n(&td->par_err_slot[ep], &exp, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                    break;
+                }
+            }
+        }
+        ws->w_dirty = 1;
+        td_barrier(td, nth);
+        if (__atomic_load_n(&td->par_err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+        ep ^= 1;
     }
-    ws->w_dirty = 0;
-    td_barrier(td, nth);
+    else
+    {
+        for (;;)
+        {
+            _uint_t r0 = __atomic_fetch_add(&td->tile_next, 8U, __ATOMIC_RELAXED);
+            if (r0 >= K) break;
+            _uint_t r1 = (r0 + 8U > K) ? K : (r0 + 8U);
+            for (_uint_t r = r0; r < r1; ++r)
+                td_assemble_row(ctx, td, ws, td->ax, r);
+        }
+        ws->w_dirty = 0;
+        td_barrier(td, nth);
+    }
 
-    /* Phase 3: Blocked partial-pivoted DGETRF on K x K dense matrix S
-     *   - AVX-512F ZMM panel factorization with fused next-pivot search
-     *   - Fused right-DLASWP + DTRSM per column tile (keeps panel rows L1d-hot)
-     *   - Deferred (lazy) left-DLASWP applied once at end of Phase 3 in parallel
-     *   - Only 3 barriers per panel (down from 5)! */
+    /* Phase 3: Blocked partial-pivoted GETRF on K x K dense matrix S / S32 */
     const _uint_t PB = (K >= 1024U) ? 64U : 32U;
     for (_uint_t k0 = 0; k0 < K; k0 += PB)
     {
@@ -963,7 +1662,9 @@ void nics_td_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws)
         if (tid == 0)
         {
             _uint_t sr = 0;
-            int rc = td_factor_panel_piv(ctx, td, k0, k1, &sr);
+            int rc = use_fp32
+                     ? td32_factor_panel_piv(ctx, td, k0, k1, &sr)
+                     : td_factor_panel_piv(ctx, td, k0, k1, &sr);
             if (rc != NICS_OK)
             {
                 td->par_sing = sr;
@@ -978,16 +1679,24 @@ void nics_td_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws)
 
         if (k1 >= K) break;
 
-        /* Fused parallel right-DLASWP + DTRSM across trailing column tiles [k1..K) */
+        /* Fused parallel right-LASWP + TRSM across trailing column tiles [k1..K) */
         for (;;)
         {
             _uint_t c0 = __atomic_fetch_add(&td->tile_next, 64U, __ATOMIC_RELAXED);
             if (c0 >= K) break;
             _uint_t c1 = (c0 + 64U > K) ? K : (c0 + 64U);
-            td_dlaswp_cols(td, k0, k1, c0, c1);
-            td_dtrsm_u(S, ld, k0, kb, c0, c1);
+            if (use_fp32)
+            {
+                td32_slaswp_cols(td, k0, k1, c0, c1);
+                td32_strsm_u(S32, ld32, k0, kb, c0, c1);
+            }
+            else
+            {
+                td_dlaswp_cols(td, k0, k1, c0, c1);
+                td_dtrsm_u(S, ld, k0, kb, c0, c1);
+            }
         }
-        /* Barrier + last thread resets tile_next = k1 for DGEMM (hybrid spin-then-futex) */
+        /* Barrier + last thread resets tile_next = k1 for GEMM (hybrid spin-then-futex) */
         {
             int gen = __atomic_load_n(&td->bar_gen, __ATOMIC_RELAXED);
             int arr = __atomic_add_fetch(&td->bar_cnt, 1, __ATOMIC_ACQ_REL);
@@ -1027,21 +1736,31 @@ void nics_td_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws)
             }
         }
 
-        /* Parallel AVX-512F ZMM 6x24 DGEMM on trailing rows [k1..K) */
+        /* Parallel AVX-512F ZMM GEMM on trailing rows [k1..K) */
         for (;;)
         {
             _uint_t r0 = __atomic_fetch_add(&td->tile_next, 24U, __ATOMIC_RELAXED);
             if (r0 >= K) break;
             _uint_t r1 = (r0 + 24U > K) ? K : (r0 + 24U);
-            td_dgemm_sub(S + (size_t)k1 * ld + k1, ld,
-                         S + (size_t)k1 * ld + k0, ld,
-                         S + (size_t)k0 * ld + k1, ld,
-                         r0 - k1, r1 - k1, 0, K - k1, kb);
+            if (use_fp32)
+            {
+                td32_sgemm_sub(S32 + (size_t)k1 * ld32 + k1, ld32,
+                               S32 + (size_t)k1 * ld32 + k0, ld32,
+                               S32 + (size_t)k0 * ld32 + k1, ld32,
+                               r0 - k1, r1 - k1, 0, K - k1, kb);
+            }
+            else
+            {
+                td_dgemm_sub(S + (size_t)k1 * ld + k1, ld,
+                             S + (size_t)k1 * ld + k0, ld,
+                             S + (size_t)k0 * ld + k1, ld,
+                             r0 - k1, r1 - k1, 0, K - k1, kb);
+            }
         }
         td_barrier(td, nth);
     }
 
-    /* Single parallel deferred left-DLASWP pass over panel column blocks [c0..c1) */
+    /* Single parallel deferred left-LASWP pass over panel column blocks [c0..c1) */
     if (K > PB)
     {
         if (tid == 0) __atomic_store_n(&td->tile_next, 0, __ATOMIC_RELAXED);
@@ -1051,7 +1770,8 @@ void nics_td_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws)
             _uint_t c0 = __atomic_fetch_add(&td->tile_next, PB, __ATOMIC_RELAXED);
             _uint_t c1 = c0 + PB;
             if (c1 >= K) break;
-            td_dlaswp_cols(td, c1, K, c0, c1);
+            if (use_fp32) td32_slaswp_cols(td, c1, K, c0, c1);
+            else td_dlaswp_cols(td, c1, K, c0, c1);
         }
         td_barrier(td, nth);
     }
@@ -1060,19 +1780,41 @@ void nics_td_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws)
 int nics_td_factor(NicsLUContext *ctx, const _double_t *ax, int threads)
 {
     NicsTailDense *td = (NicsTailDense *)ctx->tail_dense;
+    int tried_fp32 = 0;
     if (!td) return NICS_ERR_NOT_ANALYZED;
 
+retry_fp64:
     ctx->par_perturb_eps = 0.0;
     ctx->par_do_dyn_scale = 0;
     ctx->par_check_piv_stab = 1;
     ctx->par_error = NICS_OK;
     ctx->par_mode = 0;
 
+    if (!td->fp32_disabled && td->K >= 1024U && ctx->cfg[12] == 0.0 && ctx->cfg[18] <= 0.0)
+    {
+        if (td32_ensure_bufs(td) == NICS_OK)
+        {
+            td->use_fp32 = 1;
+            tried_fp32 = 1;
+        }
+        else
+        {
+            td->use_fp32 = 0;
+            td->fp32_disabled = 1;
+        }
+    }
+    else
+    {
+        td->use_fp32 = 0;
+    }
+
     if (threads <= 1 || !ctx->threads_created || ctx->pool_size <= 1)
     {
         /* Serial path */
-        _uint_t s0 = td->s0, K = td->K, ld = td->ld, sr = 0;
+        _uint_t s0 = td->s0, K = td->K, ld = td->ld, ld32 = td->ld32, sr = 0;
         double *S = td->S;
+        float *S32 = td->S32;
+        int use_fp32 = td->use_fp32;
         int rc;
         ctx->active_threads = 1;
         ctx->par_need_wait = 0;
@@ -1084,25 +1826,74 @@ int nics_td_factor(NicsLUContext *ctx, const _double_t *ax, int threads)
             rc = nics_refactorize_real_row(ctx, &ctx->serial_ws, ax, k);
             if (rc != NICS_OK) { ctx->stat[18] = (double)ctx->serial_ws.singular_row; return rc; }
         }
-        for (_uint_t r = 0; r < K; ++r)
-            td_assemble_row(ctx, td, &ctx->serial_ws, ax, r);
-        ctx->serial_ws.w_dirty = 0;
+        if (use_fp32)
+        {
+            for (_uint_t r = 0; r < K; ++r)
+            {
+                rc = td32_assemble_row(ctx, td, &ctx->serial_ws, ax, r);
+                if (rc != NICS_OK)
+                {
+                    td->fp32_disabled = 1; td->use_fp32 = 0; tried_fp32 = 0;
+                    free(td->S32); td->S32 = NULL;
+                    free(td->dinv32); td->dinv32 = NULL;
+                    free(td->solve_tmp32); td->solve_tmp32 = NULL;
+                    goto retry_fp64;
+                }
+            }
+            ctx->serial_ws.w_dirty = 1;
+        }
+        else
+        {
+            for (_uint_t r = 0; r < K; ++r)
+                td_assemble_row(ctx, td, &ctx->serial_ws, ax, r);
+            ctx->serial_ws.w_dirty = 0;
+        }
         const _uint_t PB = (K >= 1024U) ? 64U : 32U;
         for (_uint_t k0 = 0; k0 < K; k0 += PB)
         {
             _uint_t k1 = (k0 + PB > K) ? K : (k0 + PB);
             _uint_t kb = k1 - k0;
-            rc = td_factor_panel_piv(ctx, td, k0, k1, &sr);
-            if (rc != NICS_OK) { ctx->stat[18] = (double)sr; return rc; }
-            td_dlaswp_cols(td, k0, k1, 0, k0);
-            if (k1 < K)
+            rc = use_fp32
+                 ? td32_factor_panel_piv(ctx, td, k0, k1, &sr)
+                 : td_factor_panel_piv(ctx, td, k0, k1, &sr);
+            if (rc != NICS_OK)
             {
-                td_dlaswp_cols(td, k0, k1, k1, K);
-                td_dtrsm_u(S, ld, k0, kb, k1, K);
-                td_dgemm_sub(S + (size_t)k1 * ld + k1, ld,
-                             S + (size_t)k1 * ld + k0, ld,
-                             S + (size_t)k0 * ld + k1, ld,
-                             0, K - k1, 0, K - k1, kb);
+                if (tried_fp32)
+                {
+                    td->fp32_disabled = 1; td->use_fp32 = 0; tried_fp32 = 0;
+                    free(td->S32); td->S32 = NULL;
+                    free(td->dinv32); td->dinv32 = NULL;
+                    free(td->solve_tmp32); td->solve_tmp32 = NULL;
+                    goto retry_fp64;
+                }
+                ctx->stat[18] = (double)sr;
+                return rc;
+            }
+            if (use_fp32)
+            {
+                td32_slaswp_cols(td, k0, k1, 0, k0);
+                if (k1 < K)
+                {
+                    td32_slaswp_cols(td, k0, k1, k1, K);
+                    td32_strsm_u(S32, ld32, k0, kb, k1, K);
+                    td32_sgemm_sub(S32 + (size_t)k1 * ld32 + k1, ld32,
+                                   S32 + (size_t)k1 * ld32 + k0, ld32,
+                                   S32 + (size_t)k0 * ld32 + k1, ld32,
+                                   0, K - k1, 0, K - k1, kb);
+                }
+            }
+            else
+            {
+                td_dlaswp_cols(td, k0, k1, 0, k0);
+                if (k1 < K)
+                {
+                    td_dlaswp_cols(td, k0, k1, k1, K);
+                    td_dtrsm_u(S, ld, k0, kb, k1, K);
+                    td_dgemm_sub(S + (size_t)k1 * ld + k1, ld,
+                                 S + (size_t)k1 * ld + k0, ld,
+                                 S + (size_t)k0 * ld + k1, ld,
+                                 0, K - k1, 0, K - k1, kb);
+                }
             }
         }
     }
@@ -1139,6 +1930,14 @@ int nics_td_factor(NicsLUContext *ctx, const _double_t *ax, int threads)
         }
         if (td->par_err != NICS_OK)
         {
+            if (tried_fp32 && td->par_err == NICS_ERR_ABNORMAL_VAL)
+            {
+                td->fp32_disabled = 1; td->use_fp32 = 0; tried_fp32 = 0;
+                free(td->S32); td->S32 = NULL;
+                free(td->dinv32); td->dinv32 = NULL;
+                free(td->solve_tmp32); td->solve_tmp32 = NULL;
+                goto retry_fp64;
+            }
             ctx->stat[18] = (double)td->par_sing;
             return td->par_err;
         }
@@ -1148,6 +1947,23 @@ int nics_td_factor(NicsLUContext *ctx, const _double_t *ax, int threads)
     ctx->det_valid = 0;
     ctx->tail_dense_dirty = 1;
     ctx->sn_dirty = (ctx->sn_count > 0) ? 1 : 0;
+
+    if (td->use_fp32 && !td->fp32_verified)
+    {
+        if (td32_verify_probe(ctx, td, ax) == NICS_OK)
+        {
+            td->fp32_verified = 1;
+        }
+        else
+        {
+            td->fp32_disabled = 1; td->use_fp32 = 0; tried_fp32 = 0;
+            free(td->S32); td->S32 = NULL;
+            free(td->dinv32); td->dinv32 = NULL;
+            free(td->solve_tmp32); td->solve_tmp32 = NULL;
+            goto retry_fp64;
+        }
+    }
+
     ctx->stat[14] += 1.0;
     ctx->stat[17] = 4.0; /* Phase-2 Dense Schur Complement LU */
     return NICS_OK;
@@ -1234,11 +2050,138 @@ static inline void td_dot4(
     *d0 = s0; *d1 = s1; *d2 = s2; *d3 = s3;
 }
 
-/* Dense triangular forward/backward solve on K x K matrix S */
-int nics_td_solve(NicsLUContext *ctx, const _double_t *b, _double_t *x)
+#ifdef NICS_TD_CAN_AVX512
+__attribute__((target("avx512f,fma")))
+static inline float td32_dot_avx512(const float * __restrict a, const float * __restrict b, _uint_t len)
+{
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    _uint_t c = 0;
+    for (; c + 31U < len; c += 32U)
+    {
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + c),      _mm512_loadu_ps(b + c),      a0);
+        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + c + 16), _mm512_loadu_ps(b + c + 16), a1);
+    }
+    for (; c + 15U < len; c += 16U)
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + c), _mm512_loadu_ps(b + c), a0);
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
+    for (; c < len; ++c) sum += a[c] * b[c];
+    return sum;
+}
+
+__attribute__((target("avx512f,fma")))
+static inline void td32_dot4_avx512(
+    const float * __restrict p0, const float * __restrict p1,
+    const float * __restrict p2, const float * __restrict p3,
+    const float * __restrict y, _uint_t len,
+    float *d0, float *d1, float *d2, float *d3)
+{
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    _uint_t c = 0;
+    for (; c + 15U < len; c += 16U)
+    {
+        __m512 yv = _mm512_loadu_ps(y + c);
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(p0 + c), yv, a0);
+        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(p1 + c), yv, a1);
+        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(p2 + c), yv, a2);
+        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(p3 + c), yv, a3);
+    }
+    float s0 = _mm512_reduce_add_ps(a0);
+    float s1 = _mm512_reduce_add_ps(a1);
+    float s2 = _mm512_reduce_add_ps(a2);
+    float s3 = _mm512_reduce_add_ps(a3);
+    for (; c < len; ++c)
+    {
+        float yv = y[c];
+        s0 += p0[c] * yv; s1 += p1[c] * yv;
+        s2 += p2[c] * yv; s3 += p3[c] * yv;
+    }
+    *d0 = s0; *d1 = s1; *d2 = s2; *d3 = s3;
+}
+#endif
+
+static inline float td32_dot_ps(const float * __restrict a, const float * __restrict b, _uint_t len)
+{
+    _uint_t c = 0;
+    float sum = 0.0f;
+#ifdef NICS_TD_CAN_AVX512
+    if (len >= 64U && td_use_avx512f())
+        return td32_dot_avx512(a, b, len);
+#endif
+#ifdef NICS_TD_CAN_AVX2
+    if (len >= 16U)
+    {
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        for (; c + 15U < len; c += 16U)
+        {
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + c),     _mm256_loadu_ps(b + c),     a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + c + 8), _mm256_loadu_ps(b + c + 8), a1);
+        }
+        float t[8]; _mm256_storeu_ps(t, _mm256_add_ps(a0, a1));
+        sum = ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]));
+    }
+#endif
+    for (; c < len; ++c) sum += a[c] * b[c];
+    return sum;
+}
+
+static inline void td32_dot4_ps(
+    const float * __restrict p0, const float * __restrict p1,
+    const float * __restrict p2, const float * __restrict p3,
+    const float * __restrict y, _uint_t len,
+    float *d0, float *d1, float *d2, float *d3)
+{
+#ifdef NICS_TD_CAN_AVX512
+    if (len >= 64U && td_use_avx512f())
+    {
+        td32_dot4_avx512(p0, p1, p2, p3, y, len, d0, d1, d2, d3);
+        return;
+    }
+#endif
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    _uint_t c = 0;
+#ifdef NICS_TD_CAN_AVX2
+    if (len >= 8U)
+    {
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        for (; c + 7U < len; c += 8U)
+        {
+            __m256 yv = _mm256_loadu_ps(y + c);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0 + c), yv, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(p1 + c), yv, a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(p2 + c), yv, a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(p3 + c), yv, a3);
+        }
+        float t[8];
+        _mm256_storeu_ps(t, a0); s0 = ((t[0]+t[1])+(t[2]+t[3])) + ((t[4]+t[5])+(t[6]+t[7]));
+        _mm256_storeu_ps(t, a1); s1 = ((t[0]+t[1])+(t[2]+t[3])) + ((t[4]+t[5])+(t[6]+t[7]));
+        _mm256_storeu_ps(t, a2); s2 = ((t[0]+t[1])+(t[2]+t[3])) + ((t[4]+t[5])+(t[6]+t[7]));
+        _mm256_storeu_ps(t, a3); s3 = ((t[0]+t[1])+(t[2]+t[3])) + ((t[4]+t[5])+(t[6]+t[7]));
+    }
+#endif
+    for (; c < len; ++c)
+    {
+        float yv = y[c];
+        s0 += p0[c] * yv; s1 += p1[c] * yv;
+        s2 += p2[c] * yv; s3 += p3[c] * yv;
+    }
+    *d0 = s0; *d1 = s1; *d2 = s2; *d3 = s3;
+}
+
+int nics_td_is_fp32(const NicsLUContext *ctx)
+{
+    const NicsTailDense *td = (ctx && ctx->tail_dense) ? (const NicsTailDense *)ctx->tail_dense : NULL;
+    return (td && td->use_fp32) ? 1 : 0;
+}
+
+/* Dense triangular forward/backward solve on K x K matrix S (FP64) or S32 (FP32) */
+int nics_td_solve_raw(NicsLUContext *ctx, const _double_t *b, _double_t *x)
 {
     NicsTailDense *td = (NicsTailDense *)ctx->tail_dense;
     _uint_t n = td->n, s0 = td->s0, K = td->K, ld = td->ld;
+    int sret = nics_ensure_solve_bufs(ctx);
+    if (sret != NICS_OK) return sret;
     double * __restrict y = ctx->solve_y;
     const _uint_t * __restrict rp = ctx->row_perm;
     const _uint_t * __restrict cp = ctx->col_perm;
@@ -1295,58 +2238,126 @@ int nics_td_solve(NicsLUContext *ctx, const _double_t *b, _double_t *x)
         if (pr != r) { double tmp = y2[r]; y2[r] = y2[pr]; y2[pr] = tmp; }
     }
 
-    /* 5. Dense forward solve L_22 y_2 = y_2 (4-row blocked AVX-512F/AVX2+FMA) */
+    /* 5 & 6. Dense forward/backward triangular solves L_22 / U_22 */
+    if (td->use_fp32)
     {
-        _uint_t r = 0;
-        for (; r + 3U < K; r += 4U)
-        {
-            const double * __restrict sr0 = S + (size_t)r * ld;
-            const double * __restrict sr1 = sr0 + ld;
-            const double * __restrict sr2 = sr1 + ld;
-            const double * __restrict sr3 = sr2 + ld;
-            if (r > 0)
-            {
-                double d0, d1, d2, d3;
-                td_dot4(sr0, sr1, sr2, sr3, y2, r, &d0, &d1, &d2, &d3);
-                y2[r] -= d0; y2[r + 1] -= d1; y2[r + 2] -= d2; y2[r + 3] -= d3;
-            }
-            double y0 = y2[r];
-            double y1 = y2[r + 1] - sr1[r] * y0;
-            double y2v = y2[r + 2] - sr2[r] * y0 - sr2[r + 1] * y1;
-            double y3 = y2[r + 3] - sr3[r] * y0 - sr3[r + 1] * y1 - sr3[r + 2] * y2v;
-            y2[r + 1] = y1; y2[r + 2] = y2v; y2[r + 3] = y3;
-        }
-        for (; r < K; ++r)
-            y2[r] -= td_dot_pd(S + (size_t)r * ld, y2, r);
-    }
+        const float * __restrict S32 = td->S32;
+        const float * __restrict sdinv32 = td->dinv32;
+        float * __restrict yf = td->solve_tmp32;
+        _uint_t ld32 = td->ld32;
+        for (_uint_t r = 0; r < K; ++r) yf[r] = (float)y2[r];
 
-    /* 6. Dense backward solve U_22 y_2 = y_2 (4-row blocked AVX-512F/AVX2+FMA) */
-    {
-        _uint_t r = K;
-        while (r >= 4U)
+        /* 5. Dense FP32 forward solve L_22 yf = yf */
         {
-            r -= 4U;
-            const double * __restrict sr0 = S + (size_t)r * ld;
-            const double * __restrict sr1 = sr0 + ld;
-            const double * __restrict sr2 = sr1 + ld;
-            const double * __restrict sr3 = sr2 + ld;
-            _uint_t c0 = r + 4U, len = K - c0;
-            if (len > 0)
+            _uint_t r = 0;
+            for (; r + 3U < K; r += 4U)
             {
-                double d0, d1, d2, d3;
-                td_dot4(sr0 + c0, sr1 + c0, sr2 + c0, sr3 + c0, y2 + c0, len, &d0, &d1, &d2, &d3);
-                y2[r] -= d0; y2[r + 1] -= d1; y2[r + 2] -= d2; y2[r + 3] -= d3;
+                const float * __restrict sr0 = S32 + (size_t)r * ld32;
+                const float * __restrict sr1 = sr0 + ld32;
+                const float * __restrict sr2 = sr1 + ld32;
+                const float * __restrict sr3 = sr2 + ld32;
+                if (r > 0)
+                {
+                    float d0, d1, d2, d3;
+                    td32_dot4_ps(sr0, sr1, sr2, sr3, yf, r, &d0, &d1, &d2, &d3);
+                    yf[r] -= d0; yf[r + 1] -= d1; yf[r + 2] -= d2; yf[r + 3] -= d3;
+                }
+                float y0 = yf[r];
+                float y1 = yf[r + 1] - sr1[r] * y0;
+                float y2v = yf[r + 2] - sr2[r] * y0 - sr2[r + 1] * y1;
+                float y3 = yf[r + 3] - sr3[r] * y0 - sr3[r + 1] * y1 - sr3[r + 2] * y2v;
+                yf[r + 1] = y1; yf[r + 2] = y2v; yf[r + 3] = y3;
             }
-            double y3 = y2[r + 3] * sdinv[r + 3];
-            double y2v = (y2[r + 2] - sr2[r + 3] * y3) * sdinv[r + 2];
-            double y1 = (y2[r + 1] - sr1[r + 2] * y2v - sr1[r + 3] * y3) * sdinv[r + 1];
-            double y0 = (y2[r] - sr0[r + 1] * y1 - sr0[r + 2] * y2v - sr0[r + 3] * y3) * sdinv[r];
-            y2[r] = y0; y2[r + 1] = y1; y2[r + 2] = y2v; y2[r + 3] = y3;
+            for (; r < K; ++r)
+                yf[r] -= td32_dot_ps(S32 + (size_t)r * ld32, yf, r);
         }
-        while (r > 0)
+
+        /* 6. Dense FP32 backward solve U_22 yf = yf */
         {
-            --r;
-            y2[r] = (y2[r] - td_dot_pd(S + (size_t)r * ld + r + 1, y2 + r + 1, K - r - 1)) * sdinv[r];
+            _uint_t r = K;
+            while (r >= 4U)
+            {
+                r -= 4U;
+                const float * __restrict sr0 = S32 + (size_t)r * ld32;
+                const float * __restrict sr1 = sr0 + ld32;
+                const float * __restrict sr2 = sr1 + ld32;
+                const float * __restrict sr3 = sr2 + ld32;
+                _uint_t c0 = r + 4U, len = K - c0;
+                if (len > 0)
+                {
+                    float d0, d1, d2, d3;
+                    td32_dot4_ps(sr0 + c0, sr1 + c0, sr2 + c0, sr3 + c0, yf + c0, len, &d0, &d1, &d2, &d3);
+                    yf[r] -= d0; yf[r + 1] -= d1; yf[r + 2] -= d2; yf[r + 3] -= d3;
+                }
+                float y3 = yf[r + 3] * sdinv32[r + 3];
+                float y2v = (yf[r + 2] - sr2[r + 3] * y3) * sdinv32[r + 2];
+                float y1 = (yf[r + 1] - sr1[r + 2] * y2v - sr1[r + 3] * y3) * sdinv32[r + 1];
+                float y0 = (yf[r] - sr0[r + 1] * y1 - sr0[r + 2] * y2v - sr0[r + 3] * y3) * sdinv32[r];
+                yf[r] = y0; yf[r + 1] = y1; yf[r + 2] = y2v; yf[r + 3] = y3;
+            }
+            while (r > 0)
+            {
+                --r;
+                yf[r] = (yf[r] - td32_dot_ps(S32 + (size_t)r * ld32 + r + 1, yf + r + 1, K - r - 1)) * sdinv32[r];
+            }
+        }
+        for (_uint_t r = 0; r < K; ++r) y2[r] = (double)yf[r];
+    }
+    else
+    {
+        /* 5. Dense FP64 forward solve L_22 y_2 = y_2 (4-row blocked AVX-512F/AVX2+FMA) */
+        {
+            _uint_t r = 0;
+            for (; r + 3U < K; r += 4U)
+            {
+                const double * __restrict sr0 = S + (size_t)r * ld;
+                const double * __restrict sr1 = sr0 + ld;
+                const double * __restrict sr2 = sr1 + ld;
+                const double * __restrict sr3 = sr2 + ld;
+                if (r > 0)
+                {
+                    double d0, d1, d2, d3;
+                    td_dot4(sr0, sr1, sr2, sr3, y2, r, &d0, &d1, &d2, &d3);
+                    y2[r] -= d0; y2[r + 1] -= d1; y2[r + 2] -= d2; y2[r + 3] -= d3;
+                }
+                double y0 = y2[r];
+                double y1 = y2[r + 1] - sr1[r] * y0;
+                double y2v = y2[r + 2] - sr2[r] * y0 - sr2[r + 1] * y1;
+                double y3 = y2[r + 3] - sr3[r] * y0 - sr3[r + 1] * y1 - sr3[r + 2] * y2v;
+                y2[r + 1] = y1; y2[r + 2] = y2v; y2[r + 3] = y3;
+            }
+            for (; r < K; ++r)
+                y2[r] -= td_dot_pd(S + (size_t)r * ld, y2, r);
+        }
+
+        /* 6. Dense FP64 backward solve U_22 y_2 = y_2 (4-row blocked AVX-512F/AVX2+FMA) */
+        {
+            _uint_t r = K;
+            while (r >= 4U)
+            {
+                r -= 4U;
+                const double * __restrict sr0 = S + (size_t)r * ld;
+                const double * __restrict sr1 = sr0 + ld;
+                const double * __restrict sr2 = sr1 + ld;
+                const double * __restrict sr3 = sr2 + ld;
+                _uint_t c0 = r + 4U, len = K - c0;
+                if (len > 0)
+                {
+                    double d0, d1, d2, d3;
+                    td_dot4(sr0 + c0, sr1 + c0, sr2 + c0, sr3 + c0, y2 + c0, len, &d0, &d1, &d2, &d3);
+                    y2[r] -= d0; y2[r + 1] -= d1; y2[r + 2] -= d2; y2[r + 3] -= d3;
+                }
+                double y3 = y2[r + 3] * sdinv[r + 3];
+                double y2v = (y2[r + 2] - sr2[r + 3] * y3) * sdinv[r + 2];
+                double y1 = (y2[r + 1] - sr1[r + 2] * y2v - sr1[r + 3] * y3) * sdinv[r + 1];
+                double y0 = (y2[r] - sr0[r + 1] * y1 - sr0[r + 2] * y2v - sr0[r + 3] * y3) * sdinv[r];
+                y2[r] = y0; y2[r + 1] = y1; y2[r + 2] = y2v; y2[r + 3] = y3;
+            }
+            while (r > 0)
+            {
+                --r;
+                y2[r] = (y2[r] - td_dot_pd(S + (size_t)r * ld + r + 1, y2 + r + 1, K - r - 1)) * sdinv[r];
+            }
         }
     }
 
@@ -1416,8 +2427,227 @@ int nics_td_solve(NicsLUContext *ctx, const _double_t *b, _double_t *x)
     return NICS_OK;
 }
 
+int nics_td_solve(NicsLUContext *ctx, const _double_t *b, _double_t *x)
+{
+    return nics_td_solve_raw(ctx, b, x);
+}
+
+static int td32_ensure_ir_bufs(NicsTailDense *td, _uint_t n)
+{
+    if (!td->ir_r)
+    {
+        td->ir_r = (double *)malloc((size_t)n * sizeof(double));
+        if (!td->ir_r) return NICS_ERR_OOM;
+    }
+    if (!td->ir_dx)
+    {
+        td->ir_dx = (double *)malloc((size_t)n * sizeof(double));
+        if (!td->ir_dx) return NICS_ERR_OOM;
+    }
+    if (!td->ir_b)
+    {
+        td->ir_b = (double *)malloc((size_t)n * sizeof(double));
+        if (!td->ir_b) return NICS_ERR_OOM;
+    }
+    return NICS_OK;
+}
+
+static void td32_vec_norms(const double *v, _uint_t n, double *out_l2, double *out_linf)
+{
+    double vmax = 0.0, s2 = 0.0;
+    for (_uint_t i = 0; i < n; ++i)
+    {
+        double av = fabs(v[i]);
+        if (!isfinite(av)) { *out_l2 = INFINITY; *out_linf = INFINITY; return; }
+        if (av > vmax) vmax = av;
+    }
+    if (vmax == 0.0) { *out_l2 = 0.0; *out_linf = 0.0; return; }
+    for (_uint_t i = 0; i < n; ++i)
+    {
+        double t = v[i] / vmax;
+        s2 += t * t;
+    }
+    *out_linf = vmax;
+    *out_l2 = vmax * sqrt(s2);
+}
+
+static void td32_compute_res(
+    const NicsLUContext *ctx, const _double_t *ax64, const _double_t *b_in,
+    const _double_t *x, int use_wb, double *r, double *out_r2, double *out_rinf)
+{
+    _uint_t n = ctx->n;
+    const _uint_t *ap = ctx->a_ap;
+    const _uint_t *ai = ctx->a_ai;
+    double s2 = 0.0, rmax = 0.0;
+    for (_uint_t i = 0; i < n; ++i)
+    {
+        double s = b_in[i];
+        size_t p = ap[i], pe = ap[i + 1U];
+        for (; p + 3U < pe; p += 4U)
+            s -= ax64[p] * x[ai[p]] + ax64[p+1] * x[ai[p+1]] + ax64[p+2] * x[ai[p+2]] + ax64[p+3] * x[ai[p+3]];
+        for (; p < pe; ++p) s -= ax64[p] * x[ai[p]];
+        r[i] = s;
+        if (!use_wb)
+        {
+            double av = fabs(s);
+            s2 += s * s;
+            if (av > rmax) rmax = av;
+        }
+    }
+    if (use_wb)
+    {
+        nics_inc_wb_add_ax(ctx, x, r, 1);
+        td32_vec_norms(r, n, out_r2, out_rinf);
+    }
+    else if (!isfinite(s2) || !isfinite(rmax) ||
+             (rmax > 0.0 && (s2 == 0.0 || s2 > 1e200 || s2 < 1e-200)))
+    {
+        td32_vec_norms(r, n, out_r2, out_rinf);
+    }
+    else
+    {
+        *out_rinf = rmax;
+        *out_r2 = sqrt(s2);
+    }
+}
+
+static inline int td32_ir_converged(double r2, double r_inf, double b2, double b_inf)
+{
+    return isfinite(r2) && isfinite(r_inf) && (r2 / b2) < 1e-10 && (r_inf / b_inf) < 1e-9;
+}
+
+static int td32_solve_and_refine_impl(
+    NicsLUContext *ctx, const _double_t *base_ax, const _double_t *b, _double_t *x,
+    int max_ir, int use_wb, int allow_fb, double *out_rel2)
+{
+    NicsTailDense *td = (NicsTailDense *)ctx->tail_dense;
+    _uint_t n = ctx->n;
+    const _double_t *b_in = b;
+    double *r, *dx;
+    double b2 = 0.0, b_inf = 0.0, r2 = 0.0, r_inf = 0.0;
+    int rc;
+
+    if (!td || !base_ax || !b || !x) return NICS_ERR_ARGUMENT;
+    if (n == 0) { if (out_rel2) *out_rel2 = 0.0; return NICS_OK; }
+
+    rc = td32_ensure_ir_bufs(td, n);
+    if (rc != NICS_OK) return rc;
+    r = td->ir_r;
+    dx = td->ir_dx;
+    if (x == b)
+    {
+        memcpy(td->ir_b, b, (size_t)n * sizeof(double));
+        b_in = td->ir_b;
+    }
+
+    td32_vec_norms(b_in, n, &b2, &b_inf);
+    if (!isfinite(b2) || !isfinite(b_inf)) return NICS_ERR_ABNORMAL_VAL;
+    if (b2 == 0.0 || b_inf == 0.0)
+    {
+        memset(x, 0, (size_t)n * sizeof(double));
+        if (out_rel2) *out_rel2 = 0.0;
+        return NICS_OK;
+    }
+
+    rc = nics_td_solve_raw(ctx, b_in, x);
+    if (rc == NICS_OK && use_wb)
+        rc = nics_inc_wb_apply(ctx, x);
+    if (rc != NICS_OK) goto fallback;
+
+    td32_compute_res(ctx, base_ax, b_in, x, use_wb, r, &r2, &r_inf);
+    if (out_rel2) *out_rel2 = isfinite(r2) ? (r2 / b2) : 1e300;
+    if (td32_ir_converged(r2, r_inf, b2, b_inf)) return NICS_OK;
+
+    if (isfinite(r2) && (r2 / b2) < 0.05)
+    {
+        int cap = (max_ir > 0) ? max_ir : 6;
+        for (int it = 0; it < cap; ++it)
+        {
+            double prev_r2 = r2, prev_rinf = r_inf;
+            double r2_new = 0.0, rinf_new = 0.0;
+            rc = nics_td_solve_raw(ctx, r, dx);
+            if (rc == NICS_OK && use_wb)
+                rc = nics_inc_wb_apply(ctx, dx);
+            if (rc != NICS_OK) break;
+            for (_uint_t i = 0; i < n; ++i) x[i] += dx[i];
+            td32_compute_res(ctx, base_ax, b_in, x, use_wb, r, &r2_new, &rinf_new);
+            if (!isfinite(r2_new) || r2_new >= prev_r2)
+            {
+                for (_uint_t i = 0; i < n; ++i) x[i] -= dx[i];
+                r2 = prev_r2; r_inf = prev_rinf;
+                break;
+            }
+            r2 = r2_new; r_inf = rinf_new;
+            if (out_rel2) *out_rel2 = r2 / b2;
+            if (td32_ir_converged(r2, r_inf, b2, b_inf)) return NICS_OK;
+        }
+    }
+
+    if (out_rel2) *out_rel2 = isfinite(r2) ? (r2 / b2) : 1e300;
+    if (td32_ir_converged(r2, r_inf, b2, b_inf)) return NICS_OK;
+
+fallback:
+    if (!allow_fb) return NICS_ERR_NUM_SINGULAR;
+    td->fp32_disabled = 1;
+    td->use_fp32 = 0;
+    free(td->S32); td->S32 = NULL;
+    free(td->dinv32); td->dinv32 = NULL;
+    free(td->solve_tmp32); td->solve_tmp32 = NULL;
+    if (use_wb)
+        rc = nics_inc_materialize_if_wb(ctx);
+    else
+    {
+        int use_t = (ctx->active_threads > 1 && ctx->threads_created && ctx->pool_size > 1)
+                    ? ctx->active_threads : 1;
+        rc = nics_td_factor(ctx, base_ax, use_t);
+    }
+    if (rc != NICS_OK) return rc;
+    return nics_solve_base(ctx, b_in, x);
+}
+
+int nics_td_solve_and_refine(NicsLUContext *ctx, const _double_t *base_ax, const _double_t *b, _double_t *x, int max_ir)
+{
+    int use_wb = nics_inc_wb_active(ctx);
+    return td32_solve_and_refine_impl(ctx, base_ax, b, x, max_ir, use_wb, 1, NULL);
+}
+
+static int td32_verify_probe(NicsLUContext *ctx, NicsTailDense *td, const _double_t *ax)
+{
+    _uint_t n = ctx->n;
+    double *x_t, *b_t, *x_out;
+    double rel2 = 1e300;
+    int rc;
+    (void)td;
+    if (n == 0) return NICS_OK;
+
+    x_t = (double *)malloc((size_t)n * sizeof(double));
+    b_t = (double *)malloc((size_t)n * sizeof(double));
+    x_out = (double *)malloc((size_t)n * sizeof(double));
+    if (!x_t || !b_t || !x_out)
+    {
+        free(x_t); free(b_t); free(x_out);
+        return NICS_ERR_OOM;
+    }
+
+    for (_uint_t i = 0; i < n; ++i)
+        x_t[i] = 1.0 + 0.01 * (double)((int)(i % 17U) - 8);
+    for (_uint_t i = 0; i < n; ++i)
+    {
+        double s = 0.0;
+        size_t p0 = ctx->a_ap[i], p1 = ctx->a_ap[i + 1U];
+        for (size_t pt = p0; pt < p1; ++pt) s += ax[pt] * x_t[ctx->a_ai[pt]];
+        b_t[i] = s;
+    }
+
+    rc = td32_solve_and_refine_impl(ctx, ax, b_t, x_out, 4, 0, 0, &rel2);
+    free(x_t); free(b_t); free(x_out);
+    if (rc != NICS_OK || !isfinite(rel2) || rel2 >= 1e-10)
+        return NICS_ERR_NUM_SINGULAR;
+    return NICS_OK;
+}
+
 void nics_td_sync_to_flat(NicsLUContext *ctx)
 {
-    /* Prefix flat LU is already up-to-date; tail uses dense S directly in nics_td_solve. */
+    /* Prefix flat LU is already up-to-date; tail uses dense S / S32 directly in nics_td_solve_raw. */
     (void)ctx;
 }

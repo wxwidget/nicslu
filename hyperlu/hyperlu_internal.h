@@ -723,6 +723,9 @@ void nics_td_free(NicsLUContext *ctx);
 int  nics_td_factor(NicsLUContext *ctx, const _double_t *ax, int threads);
 void nics_td_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws);
 int  nics_td_solve(NicsLUContext *ctx, const _double_t *b, _double_t *x);
+int  nics_td_is_fp32(const NicsLUContext *ctx);
+int  nics_td_solve_raw(NicsLUContext *ctx, const _double_t *b, _double_t *x);
+int  nics_td_solve_and_refine(NicsLUContext *ctx, const _double_t *base_ax, const _double_t *b, _double_t *x, int max_ir);
 void nics_td_sync_to_flat(NicsLUContext *ctx);
 
 /* Zero-barrier ETree-Forest CSR LU + parallel solve (hyperlu_et_csr.c) */

@@ -731,7 +731,7 @@ int nics_solve_base(NicsLUContext *ctx, const _double_t *b, _double_t *x)
                : (ctx->mf32_active ? nics_mf32_solve_raw(ctx, b, x, 0)
                                    : nics_mf_solve_real(ctx, b, x, 0));
     if (ctx->tail_dense_valid && ctx->tail_dense_dirty)
-        return nics_td_solve(ctx, b, x);
+        return nics_td_solve_raw(ctx, b, x);
     if (ctx->et_csr_valid && !ctx->mf_dirty && !ctx->tail_dense_dirty && !ctx->sn_dirty &&
         ctx->threads_created && ctx->pool_size > 1 && (ctx->nnz_l + ctx->nnz_u) >= 250000ULL)
         return nics_et_solve(ctx, b, x);
@@ -883,6 +883,18 @@ int NicsLU_Solve(INicsLU inst, _double_t b[], _double_t x[])
             ret = nics_mf32_solve_and_refine(ctx, base_ax, b, dst, 1, 6);
         else
             ret = nics_mf32_solve_raw(ctx, b, dst, 0);
+    }
+    else if (ctx->tail_dense_valid && ctx->tail_dense_dirty && nics_td_is_fp32(ctx))
+    {
+        const _double_t *base_ax = nics_inc_get_base_ax(ctx);
+        if (base_ax)
+            ret = nics_td_solve_and_refine(ctx, base_ax, b, dst, 6);
+        else
+        {
+            ret = nics_td_solve_raw(ctx, b, dst);
+            if (ret == NICS_OK && wb_on)
+                ret = nics_inc_wb_apply(ctx, dst);
+        }
     }
     else
     {
