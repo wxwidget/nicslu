@@ -103,7 +103,8 @@ def is_ok(r):
         and r["status"] == "OK"
         and r["ana_ms"] >= 0.0
         and r["f0_ms"] > 0.0
-        and r["rf_avg_ms"] > 0.0
+        and r["rf_avg_ms"] >= 0.0
+        and (r["rf_avg_ms"] + r["sol_avg_ms"]) > 0.0
         and r["sol_avg_ms"] >= 0.0
         and r["steps"] > 0
         and r["max_relres"] < 1e-8
@@ -209,7 +210,7 @@ def main():
                         pairs.append((rp, rb))
                 if not pairs:
                     continue
-                sp_rf = gm([rb["rf_avg_ms"] / rp["rf_avg_ms"] for rp, rb in pairs])
+                sp_rf = gm([rb["rf_avg_ms"] / rp["rf_avg_ms"] for rp, rb in pairs if rp["rf_avg_ms"] > 0])
                 sp_p50 = gm([rb["rf_p50_ms"] / rp["rf_p50_ms"] for rp, rb in pairs if rp["rf_p50_ms"] > 0 and rb["rf_p50_ms"] > 0])
                 sp_step = gm([(rb["rf_avg_ms"] + rb["sol_avg_ms"]) / (rp["rf_avg_ms"] + rp["sol_avg_ms"])
                               for rp, rb in pairs if (rp["rf_avg_ms"] + rp["sol_avg_ms"]) > 0])
@@ -251,7 +252,7 @@ def main():
                     if not pairs:
                         cells.append("-")
                     else:
-                        srf = gm([rb["rf_avg_ms"] / rp["rf_avg_ms"] for rp, rb in pairs])
+                        srf = gm([rb["rf_avg_ms"] / rp["rf_avg_ms"] for rp, rb in pairs if rp["rf_avg_ms"] > 0])
                         st100 = gm([proj_tk(rb, 100) / proj_tk(rp, 100) for rp, rb in pairs])
                         cells.append(f"{fmt_x(srf)} / {fmt_x(st100)} (n={len(pairs)})")
                 print(f"| {cat} | {pok}/{len(cnms)} | " + " | ".join(cells) + " |")

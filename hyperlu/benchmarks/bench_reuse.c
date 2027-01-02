@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <time.h>
 #include "nicslu.h"
+#include "hyperlu_ext.h"
 #include "mm_loader.h"
 
 #define DEFAULT_SCENARIOS "pt1@0.20,nnz32@0.20,loc:0.01,loc:0.05,rand:0.05,full:1.0"
@@ -44,7 +45,7 @@ static void emit_err_row(const char *tag, const SSMat *m, const char *ord, int p
 
 static void run_one(const SSMat *m, const char *tag, const int *tlist, int nt,
                     int steps_req, const SSReuseScenario *scens, int nsc,
-                    double budget_ms, int no_auto) {
+                    double budget_ms, int no_auto, int track_solve) {
     size_t esz = m->is_cplx ? 2 : 1;
     size_t n_val = (m->nnz ? m->nnz : 1) * esz;
     size_t n_rhs = ((size_t)m->n ? (size_t)m->n : 1) * esz;
@@ -120,6 +121,7 @@ static void run_one(const SSMat *m, const char *tag, const int *tlist, int nt,
             memcpy(ax_cur, m->ax, n_val * sizeof(double));
             ss_make_rhs_ax(m, ax_cur, 0, b);
             memset(x, 0, n_rhs * sizeof(double));
+            if (track_solve) NicsLU_ReuseSolveReset(s);
 
             t0 = ss_now_sec();
             ret = NicsLU_Factorize(s, ax_cur, T);
@@ -151,43 +153,61 @@ static void run_one(const SSMat *m, const char *tag, const int *tlist, int nt,
                 ss_reuse_step_ax(m, m->ax, sc, si, step, &scr, ax_cur, &chg_rows, &chg_nnz);
                 ss_make_rhs_ax(m, ax_cur, step, b);
 
-                int did_fb = 0;
-                double ts = ss_now_sec();
-                ret = NicsLU_ReFactorize(s, ax_cur, T);
-                double dt_rf = (ss_now_sec() - ts) * 1e3;
-                if (ret != 0) {
-                    ts = ss_now_sec();
-                    ret = NicsLU_Factorize(s, ax_cur, T);
-                    dt_rf += (ss_now_sec() - ts) * 1e3;
-                    did_fb = 1;
-                    fallbacks++;
+                double dt_rf = 0.0, dt_sol = 0.0, res = 1e9;
+                if (track_solve) {
+                    unsigned long long h0 = 0, fb0 = 0, it0 = 0, h1 = 0, fb1 = 0, it1 = 0;
+                    NicsLU_ReuseSolveStats(s, &h0, &fb0, &it0);
+                    double ts = ss_now_sec();
+                    ret = NicsLU_ReuseSolve(s, ax_cur, b, x, T, 1e-9);
+                    double dt_step = (ss_now_sec() - ts) * 1e3;
                     if (ret != 0) { failed = 1; break; }
-                }
-
-                ts = ss_now_sec();
-                ret = NicsLU_Solve(s, b, x);
-                double dt_sol = (ss_now_sec() - ts) * 1e3;
-                if (ret != 0) { failed = 1; break; }
-
-                double res = ss_calc_rel_res_ax(m, ax_cur, b, x);
-                if (!isfinite(res)) res = 1e9;
-                if (!(res < 1e-8) && !did_fb) {
-                    /* Force dynamic partial pivoting (cfg[1]=0.001) on accuracy fallback */
-                    cfg[23] = 0.0;
-                    ts = ss_now_sec();
-                    ret = NicsLU_Factorize(s, ax_cur, T);
-                    dt_rf += (ss_now_sec() - ts) * 1e3;
-                    cfg[23] = 1.0;
-                    fallbacks++;
-                    if (ret != 0) { failed = 1; break; }
+                    NicsLU_ReuseSolveStats(s, &h1, &fb1, &it1);
+                    int did_fb = (fb1 > fb0);
+                    dt_rf = did_fb ? (stat[1] * 1e3) : 0.0;
+                    if (dt_rf > dt_step) dt_rf = dt_step;
+                    dt_sol = dt_step - dt_rf;
+                    fallbacks += (int)(fb1 - fb0);
+                    res = ss_calc_rel_res_ax(m, ax_cur, b, x);
+                    if (!isfinite(res)) res = 1e9;
+                } else {
+                    int did_fb = 0;
+                    double ts = ss_now_sec();
+                    ret = NicsLU_ReFactorize(s, ax_cur, T);
+                    dt_rf = (ss_now_sec() - ts) * 1e3;
+                    if (ret != 0) {
+                        ts = ss_now_sec();
+                        ret = NicsLU_Factorize(s, ax_cur, T);
+                        dt_rf += (ss_now_sec() - ts) * 1e3;
+                        did_fb = 1;
+                        fallbacks++;
+                        if (ret != 0) { failed = 1; break; }
+                    }
 
                     ts = ss_now_sec();
                     ret = NicsLU_Solve(s, b, x);
-                    dt_sol += (ss_now_sec() - ts) * 1e3;
+                    dt_sol = (ss_now_sec() - ts) * 1e3;
                     if (ret != 0) { failed = 1; break; }
 
                     res = ss_calc_rel_res_ax(m, ax_cur, b, x);
                     if (!isfinite(res)) res = 1e9;
+                    if (!(res < 1e-8) && !did_fb) {
+                        /* Force dynamic partial pivoting (cfg[1]=0.001) on accuracy fallback */
+                        cfg[23] = 0.0;
+                        ts = ss_now_sec();
+                        ret = NicsLU_Factorize(s, ax_cur, T);
+                        dt_rf += (ss_now_sec() - ts) * 1e3;
+                        cfg[23] = 1.0;
+                        fallbacks++;
+                        if (ret != 0) { failed = 1; break; }
+
+                        ts = ss_now_sec();
+                        ret = NicsLU_Solve(s, b, x);
+                        dt_sol += (ss_now_sec() - ts) * 1e3;
+                        if (ret != 0) { failed = 1; break; }
+
+                        res = ss_calc_rel_res_ax(m, ax_cur, b, x);
+                        if (!isfinite(res)) res = 1e9;
+                    }
                 }
 
                 if (res > max_relres) max_relres = res;
@@ -260,7 +280,7 @@ int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr,
                 "Usage: %s <TAG> <list_file> [--threads 4] [--steps 20] "
-                "[--scenarios %s] [--delta 0.02] [--budget 2500] [--no-auto]\n",
+                "[--scenarios %s] [--delta 0.02] [--budget 2500] [--no-auto] [--track factor|solve]\n",
                 argv[0], DEFAULT_SCENARIOS);
         return 1;
     }
@@ -273,6 +293,7 @@ int main(int argc, char **argv) {
     double delta = 0.02;
     double budget_ms = 2500.0;
     int no_auto = 0;
+    int track_solve = 0;
 
     for (int i = 3; i < argc; ++i) {
         if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
@@ -287,6 +308,14 @@ int main(int argc, char **argv) {
             budget_ms = strtod(argv[++i], NULL);
         } else if (strcmp(argv[i], "--no-auto") == 0) {
             no_auto = 1;
+        } else if (strcmp(argv[i], "--track") == 0 && i + 1 < argc) {
+            const char *tr = argv[++i];
+            if (strcmp(tr, "solve") == 0) track_solve = 1;
+            else if (strcmp(tr, "factor") == 0) track_solve = 0;
+            else {
+                fprintf(stderr, "[bench_reuse] Invalid --track value: %s\n", tr);
+                return 1;
+            }
         } else {
             fprintf(stderr, "[bench_reuse] Unknown argument: %s\n", argv[i]);
             return 1;
@@ -324,7 +353,7 @@ int main(int argc, char **argv) {
     while (fscanf(fp, "%63s %31s %15s %d %511s", name, cat, diff, &is_c, path) == 5) {
         SSMat m;
         if (ss_load_mtx(path, name, cat, diff, &m) == 0) {
-            run_one(&m, tag, tlist, nt, steps, scens, nsc, budget_ms, no_auto);
+            run_one(&m, tag, tlist, nt, steps, scens, nsc, budget_ms, no_auto, track_solve);
             ss_free_mat(&m);
         } else {
             for (int ti = 0; ti < nt; ++ti) {

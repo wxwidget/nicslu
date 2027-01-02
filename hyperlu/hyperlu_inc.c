@@ -615,8 +615,9 @@ static int wb_lu_factor_real(double *C, int k, int *piv)
                 C[r * k + j] -= m * C[i * k + j];
         }
     }
-    if (min_p <= 1e-10 * (max_c > 1.0 ? max_c : 1.0)) return 0;
-    if (max_p > 0.0 && min_p / max_p < 1e-10) return 0;
+    if (max_c > 1e6) return 0;
+    if (min_p <= 1e-6 * (max_c > 1.0 ? max_c : 1.0)) return 0;
+    if (max_p > 0.0 && min_p / max_p < 1e-6) return 0;
     return 1;
 }
 
@@ -675,8 +676,9 @@ static int wb_lu_factor_complex(double *C, int k, int *piv)
             }
         }
     }
-    if (min_p <= 1e-10 * (max_c > 1.0 ? max_c : 1.0)) return 0;
-    if (max_p > 0.0 && min_p / max_p < 1e-10) return 0;
+    if (max_c > 1e6) return 0;
+    if (min_p <= 1e-6 * (max_c > 1.0 ? max_c : 1.0)) return 0;
+    if (max_p > 0.0 && min_p / max_p < 1e-6) return 0;
     return 1;
 }
 
@@ -2259,5 +2261,138 @@ int nics_inc_try_refactor(NicsLUContext *ctx, const _double_t *csr_ax, int use_t
     inc->wb_active = 0;
     inc->wb_k = 0;
     inc->mwb_active = 0;
+    return NICS_OK;
+}
+
+int nics_inc_try_fast_lowrank(NicsLUContext *ctx, const _double_t *csr_ax, int use_t, int *handled)
+{
+    NicsIncState *inc;
+    _uint_t n, n_chg_rows = 0;
+    size_t n_chg_nnz = 0;
+    int aborted = 0, rc;
+    double full_rf_est, sol_est;
+
+    *handled = 0;
+    if (!ctx || !csr_ax || !ctx->inc_state || ctx->n == 0) return NICS_OK;
+    inc = (NicsIncState *)ctx->inc_state;
+    if (!inc->base_valid || inc->base_nnz != ctx->nnz || inc->base_cplx != ctx->is_complex)
+        return NICS_OK;
+    if (ctx->cfg[12] != 0.0 || ctx->cfg[18] > 0.0)
+        return NICS_OK;
+
+    if (ctx->nnz >= 128ULL)
+    {
+        int probe_diff = 0;
+        size_t pi;
+        if (!ctx->is_complex)
+        {
+            for (pi = 0; pi < 128ULL; ++pi)
+            {
+                size_t pos = (pi * ctx->nnz) >> 7;
+                if (csr_ax[pos] != inc->base_ax[pos])
+                {
+                    if (++probe_diff >= 8) return NICS_OK;
+                }
+            }
+        }
+        else
+        {
+            for (pi = 0; pi < 128ULL; ++pi)
+            {
+                size_t pos = (pi * ctx->nnz) >> 7;
+                if (csr_ax[2 * pos] != inc->base_ax[2 * pos] ||
+                    csr_ax[2 * pos + 1] != inc->base_ax[2 * pos + 1])
+                {
+                    if (++probe_diff >= 8) return NICS_OK;
+                }
+            }
+        }
+    }
+
+    rc = scan_diff_ax(ctx, inc, csr_ax, 64U, 64ULL, 64ULL, &n_chg_rows, &n_chg_nnz, &aborted);
+    if (rc != NICS_OK || aborted || n_chg_nnz == 0 || n_chg_nnz > 64ULL)
+        return NICS_OK;
+
+    n = ctx->n;
+    full_rf_est = inc->last_full_rf_sec;
+    sol_est = inc->last_sol_sec;
+    if (full_rf_est <= 0.0)
+        full_rf_est = (ctx->total_factor_flops > 0.0) ? (ctx->total_factor_flops / 5.0e9) : 1.0e-4;
+    if (sol_est <= 0.0)
+        sol_est = (ctx->solve_flops > 0.0) ? (ctx->solve_flops / 1.0e9) : (full_rf_est * 0.1);
+
+    /* Case A: MF real non-ext non-BTF */
+    if (ctx->mf_valid && !ctx->mf_is_complex && !ctx->mf_is_ext && !ctx->btf_active)
+    {
+        int ok = 0;
+        mwb_try_update(ctx, inc, csr_ax, use_t, n_chg_nnz, &ok);
+        if (ok)
+        {
+            *handled = 1;
+            return NICS_OK;
+        }
+        return NICS_OK;
+    }
+
+    /* Case B: Flat CSR / ET-CSR */
+    if (!ctx->mf_valid && !ctx->tail_dense_valid && ctx->use_flat_lu &&
+        ctx->lu_l_ap && ctx->lu_u_ap && ctx->b_ap && ctx->b_ai && ctx->b_map &&
+        ctx->row_inv && ctx->col_to_step)
+    {
+        double tot_lu = (double)(ctx->nnz_l + ctx->nnz_u);
+        double dirty_work = 0.0;
+        int ldag_aborted = 0, nd_ok = 0;
+        _uint_t nd = 0, nd_limit;
+        int par_et = (use_t > 1 && ctx->et_csr_valid && ctx->threads_created && ctx->pool_size > 1);
+
+        if (tot_lu < 1.0) tot_lu = 1.0;
+        nd_limit = (_uint_t)(0.45 * (double)n);
+        if (nd_limit < 8U) nd_limit = 8U;
+
+        if (ldag_ensure_transpose(ctx, inc) == NICS_OK)
+        {
+            nd = ldag_collect_dirty(ctx, inc, inc->chg_rows_buf, n_chg_rows,
+                                    nd_limit, &dirty_work, &ldag_aborted);
+            if (!ldag_aborted && nd > 0) nd_ok = 1;
+        }
+
+        if (nd_ok && dirty_work < (par_et ? (0.15 / (double)use_t) : 0.08) * tot_lu)
+        {
+            *handled = 1;
+            return ldag_run_partial(ctx, inc, csr_ax, nd, n_chg_nnz);
+        }
+
+        if (n_chg_rows <= INC_WB_MAX_K)
+        {
+            int misses = wb_count_misses(inc, inc->chg_rows_buf, (int)n_chg_rows);
+            if (misses == 0 || (double)misses * sol_est < 0.50 * full_rf_est)
+            {
+                int ok = 0;
+                wb_try_update(ctx, inc, csr_ax, inc->chg_rows_buf, (int)n_chg_rows, n_chg_nnz, &ok);
+                if (ok)
+                {
+                    *handled = 1;
+                    return NICS_OK;
+                }
+            }
+        }
+        return NICS_OK;
+    }
+
+    /* Case C: Complex MF / RMFE / Tail-Dense / BTF */
+    if (n_chg_rows <= INC_WB_MAX_K)
+    {
+        int misses = wb_count_misses(inc, inc->chg_rows_buf, (int)n_chg_rows);
+        if (misses == 0 || (double)misses * sol_est < 0.50 * full_rf_est)
+        {
+            int ok = 0;
+            wb_try_update(ctx, inc, csr_ax, inc->chg_rows_buf, (int)n_chg_rows, n_chg_nnz, &ok);
+            if (ok)
+            {
+                *handled = 1;
+                return NICS_OK;
+            }
+        }
+    }
     return NICS_OK;
 }

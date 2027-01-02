@@ -694,7 +694,7 @@ int nics_solve_trans_complex(NicsLUContext *ctx, const _double_t *b, _double_t *
  * Public Solve / Refine / SolveAndRefine
  * ============================================================================ */
 
-static int ensure_solve_bufs(NicsLUContext *ctx)
+int nics_ensure_solve_bufs(NicsLUContext *ctx)
 {
     _uint_t n = ctx->n;
     size_t nn = (n ? n : 1);
@@ -741,7 +741,7 @@ int nics_solve_base(NicsLUContext *ctx, const _double_t *b, _double_t *x)
 int nics_solve_base_unit(NicsLUContext *ctx, _uint_t orig_r, _double_t *x, _double_t *unit_rhs)
 {
     _uint_t n = ctx->n, k;
-    int ret = ensure_solve_bufs(ctx);
+    int ret = nics_ensure_solve_bufs(ctx);
     if (ret != NICS_OK) return ret;
 
     /* Fast path for flat non-BTF CSR: skip forward L rows [0 .. step_r] */
@@ -857,7 +857,7 @@ int NicsLU_Solve(INicsLU inst, _double_t b[], _double_t x[])
     if (!ctx->factorized || !ctx->use_flat_lu) return NICS_ERR_NOT_FACTORIZED;
     if (ctx->n == 0) return NICS_OK;
 
-    ret = ensure_solve_bufs(ctx);
+    ret = nics_ensure_solve_bufs(ctx);
     if (ret != NICS_OK) return ret;
 
     if (ctx->cfg[0] != 0.0) t0 = nics_now_sec();
@@ -891,11 +891,17 @@ int NicsLU_Solve(INicsLU inst, _double_t b[], _double_t x[])
             ret = nics_inc_wb_apply(ctx, dst);
     }
 
-    if (ctx->cfg[0] != 0.0 && ret == NICS_OK)
+    if (ret == NICS_OK)
     {
-        double dt = nics_now_sec() - t0;
-        ctx->stat[2] = dt;
-        if (!wb_on) nics_inc_record_solve_time(ctx, dt);
+        double dt = 0.0;
+        if (ctx->cfg[0] != 0.0)
+        {
+            dt = nics_now_sec() - t0;
+            ctx->stat[2] = dt;
+            if (!wb_on) nics_inc_record_solve_time(ctx, dt);
+        }
+        if (ctx->reuse_state)
+            nics_reuse_solve_record_x(ctx, dst, dt);
     }
 
     return ret;
@@ -952,7 +958,7 @@ int NicsLU_Refine(INicsLU inst, const _double_t ax[], const _double_t b[], _doub
         ctx->refine_dx = (_double_t *)nics_malloc(ctx, (size_t)n * elem_sz * sizeof(_double_t));
     if (!ctx->refine_r || !ctx->refine_dx) return NICS_ERR_OOM;
 
-    if (ensure_solve_bufs(ctx) != NICS_OK) return NICS_ERR_OOM;
+    if (nics_ensure_solve_bufs(ctx) != NICS_OK) return NICS_ERR_OOM;
 
     if (ctx->cfg[0] != 0.0) t0 = nics_now_sec();
     csr_ax = get_csr_ax(ctx, ax);
@@ -1087,7 +1093,7 @@ int NicsLU_ConditionNumber(INicsLU inst, const _double_t ax[], _double_t *cond)
     n = ctx->n;
     if (n == 0) { *cond = 1.0; return NICS_OK; }
 
-    if (ensure_solve_bufs(ctx) != NICS_OK) return NICS_ERR_OOM;
+    if (nics_ensure_solve_bufs(ctx) != NICS_OK) return NICS_ERR_OOM;
 
     csr_ax = get_csr_ax(ctx, ax);
     col_sum = (double *)calloc((size_t)n, sizeof(double));

@@ -567,6 +567,7 @@ typedef struct {
     int        par_check_stab;
     _uint_t    par_sing_row;
     volatile int par_err;
+    volatile int team_par_err[2][2];
     _Alignas(64) _uint_t par_sub_next;
     _Alignas(64) _uint_t par_tile_next;
     _Alignas(64) int     par_bar_cnt;
@@ -2284,8 +2285,10 @@ static void cmf_run_spine_range(
     _uint_t sp_begin, _uint_t sp_end,
     double *buf_M, int tid, int nth,
     volatile int *bar_cnt, volatile int *bar_gen, volatile int *bar_waiters,
+    volatile int *err_slot,
     const double *ax, int check_stab)
 {
+    int ep = 0;
     for (_uint_t sp = sp_begin; sp < sp_end; ++sp)
     {
         _uint_t s = p->spine_list[sp];
@@ -2305,7 +2308,7 @@ static void cmf_run_spine_range(
             {
                 for (_uint_t bsp = sp; bsp < sp_burst_end; ++bsp)
                 {
-                    if (__atomic_load_n(&p->par_err, __ATOMIC_RELAXED) != NICS_OK) break;
+                    if (__atomic_load_n(&err_slot[ep], __ATOMIC_RELAXED) != NICS_OK) break;
                     _uint_t bsid = p->spine_list[bsp];
                     const NicsCMFSN *bsn = &p->sns[bsid];
                     _uint_t b_bs = bsn->bs, b_m = bsn->m, b_F = b_bs + b_m, b_ld = bsn->f_ld, b_k0;
@@ -2314,7 +2317,7 @@ static void cmf_run_spine_range(
                     _uint_t *b_piv = p->piv_all ? (p->piv_all + bsn->s0) : NULL;
                     double *cc_local[128];
                     double **cc = (bsn->n_child <= 128) ? cc_local : (double **)malloc((size_t)bsn->n_child * sizeof(double *));
-                    if (!cc) { __atomic_store_n(&p->par_err, NICS_ERR_OOM, __ATOMIC_RELEASE); break; }
+                    if (!cc) { __atomic_store_n(&err_slot[ep], NICS_ERR_OOM, __ATOMIC_RELEASE); break; }
                     for (_uint_t ci = 0; ci < bsn->n_child; ++ci)
                         cc[ci] = p->sns[p->children[bsn->ch_off + ci]].spine_cb;
                     cmf_scatter_and_assemble(p, bsn, bFr, bFi, ax, cc);
@@ -2327,7 +2330,7 @@ static void cmf_run_spine_range(
                         if (ret != NICS_OK)
                         {
                             int exp = NICS_OK;
-                            if (__atomic_compare_exchange_n(&p->par_err, &exp, ret, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                            if (__atomic_compare_exchange_n(&err_slot[ep], &exp, ret, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                                 p->par_sing_row = sr;
                             break;
                         }
@@ -2343,7 +2346,7 @@ static void cmf_run_spine_range(
                             if (ret != NICS_OK)
                             {
                                 int exp = NICS_OK;
-                                if (__atomic_compare_exchange_n(&p->par_err, &exp, ret, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                if (__atomic_compare_exchange_n(&err_slot[ep], &exp, ret, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                                     p->par_sing_row = sr;
                                 break;
                             }
@@ -2353,12 +2356,13 @@ static void cmf_run_spine_range(
                                       bFr + (size_t)b_k0 * b_ld + b_k1, bFi + (size_t)b_k0 * b_ld + b_k1, b_ld,
                                       0, b_F - b_k1, 0, b_F - b_k1, b_k1 - b_k0);
                     }
-                    if (__atomic_load_n(&p->par_err, __ATOMIC_RELAXED) == NICS_OK)
+                    if (__atomic_load_n(&err_slot[ep], __ATOMIC_RELAXED) == NICS_OK)
                         cmf_extract_factors_and_cb(bsn, bFr, bFi, bsn->spine_cb);
                 }
             }
             if (nth > 1) nics_fast_barrier_wait(bar_cnt, bar_gen, bar_waiters, nth);
-            if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+            if (__atomic_load_n(&err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+            ep ^= 1;
             sp = sp_burst_end - 1U;
             continue;
         }
@@ -2367,7 +2371,7 @@ static void cmf_run_spine_range(
         {
             double *cc_local[128];
             double **cc = (sn->n_child <= 128) ? cc_local : (double **)malloc((size_t)sn->n_child * sizeof(double *));
-            if (!cc) __atomic_store_n(&p->par_err, NICS_ERR_OOM, __ATOMIC_RELEASE);
+            if (!cc) __atomic_store_n(&err_slot[ep], NICS_ERR_OOM, __ATOMIC_RELEASE);
             else
             {
                 for (_uint_t ci = 0; ci < sn->n_child; ++ci)
@@ -2377,7 +2381,8 @@ static void cmf_run_spine_range(
             }
         }
         if (nth > 1) nics_fast_barrier_wait(bar_cnt, bar_gen, bar_waiters, nth);
-        if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+        if (__atomic_load_n(&err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+        ep ^= 1;
 
         _uint_t *piv_loc = p->piv_all ? (p->piv_all + sn->s0) : NULL;
 
@@ -2393,12 +2398,13 @@ static void cmf_run_spine_range(
                 if (ret != NICS_OK)
                 {
                     int exp = NICS_OK;
-                    if (__atomic_compare_exchange_n(&p->par_err, &exp, ret, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                    if (__atomic_compare_exchange_n(&err_slot[ep], &exp, ret, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                         p->par_sing_row = sr;
                 }
             }
             nics_fast_barrier_wait(bar_cnt, bar_gen, bar_waiters, nth);
-            if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+            if (__atomic_load_n(&err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+            ep ^= 1;
 
             /* Static parallel fused right-ZLASWP + ZTRSM + per-tile U stability check across [k1 .. F) */
             if (k1 < F)
@@ -2429,7 +2435,7 @@ static void cmf_run_spine_range(
                                     if (av2 > thr2)
                                     {
                                         int exp = NICS_OK;
-                                        if (__atomic_compare_exchange_n(&p->par_err, &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                        if (__atomic_compare_exchange_n(&err_slot[ep], &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                                             p->par_sing_row = ctx->row_perm[sn->s0 + kk];
                                         break;
                                     }
@@ -2444,7 +2450,7 @@ static void cmf_run_spine_range(
                                     if (nics_cabs(frk[cc], fik[cc]) > thr)
                                     {
                                         int exp = NICS_OK;
-                                        if (__atomic_compare_exchange_n(&p->par_err, &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                        if (__atomic_compare_exchange_n(&err_slot[ep], &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                                             p->par_sing_row = ctx->row_perm[sn->s0 + kk];
                                         break;
                                     }
@@ -2455,7 +2461,8 @@ static void cmf_run_spine_range(
                 }
             }
             nics_fast_barrier_wait(bar_cnt, bar_gen, bar_waiters, nth);
-            if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+            if (__atomic_load_n(&err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+            ep ^= 1;
 
             /* Static parallel ZGEMM across trailing rows [k1 .. F) in multiples of 4 */
             if (k1 < F)
@@ -2865,6 +2872,8 @@ static void cmf_dp_worker_entry(NicsLUContext *ctx, int tid)
     NicsCMFPlan *p = (NicsCMFPlan *)ctx->mf_plan;
     const double *ax = ctx->par_ax;
     int nth = ctx->active_threads;
+    volatile int *err_slot = p->team_par_err[0];
+    int ep = 0;
     if (tid >= nth) return;
 
     for (_uint_t s = 0; s < p->nsn; ++s)
@@ -2876,7 +2885,7 @@ static void cmf_dp_worker_entry(NicsLUContext *ctx, int tid)
         {
             int ret = cmf_dp_assemble_front(p, s, ax, &bs_eff, &F, &ld);
             if (ret != NICS_OK)
-                __atomic_store_n(&p->par_err, ret, __ATOMIC_RELEASE);
+                __atomic_store_n(&err_slot[ep], ret, __ATOMIC_RELEASE);
             else
             {
                 p->dp_F_cur = F;
@@ -2890,7 +2899,8 @@ static void cmf_dp_worker_entry(NicsLUContext *ctx, int tid)
             }
         }
         cmf_barrier(p, nth);
-        if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+        if (__atomic_load_n(&err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+        ep ^= 1;
 
         F = p->dp_F_cur;
         ld = p->dp_ld_cur;
@@ -2912,7 +2922,7 @@ static void cmf_dp_worker_entry(NicsLUContext *ctx, int tid)
                     _uint_t c_upd = k1;
                     int ret = cmf_dp_factor_panel(Fr, Fi, ld, F, k0, &k1, &bs_lim, &c_upd,
                                                   sn->m > 0, sn->dp_row_gid, sn->dp_col_gid);
-                    if (ret != NICS_OK) { __atomic_store_n(&p->par_err, ret, __ATOMIC_RELEASE); break; }
+                    if (ret != NICS_OK) { __atomic_store_n(&err_slot[ep], ret, __ATOMIC_RELEASE); break; }
                     if (k1 > k0 && c_upd < F)
                     {
                         cmf_ztrsm_u(Fr, Fi, ld, k0, k1 - k0, c_upd, F);
@@ -2923,14 +2933,15 @@ static void cmf_dp_worker_entry(NicsLUContext *ctx, int tid)
                     }
                     k0 = k1;
                 }
-                if (__atomic_load_n(&p->par_err, __ATOMIC_RELAXED) == NICS_OK)
+                if (__atomic_load_n(&err_slot[ep], __ATOMIC_RELAXED) == NICS_OK)
                 {
                     int ret = cmf_dp_extract_front(sn, Fr, Fi, bs_eff_loc, bs_lim, F, ld);
-                    if (ret != NICS_OK) __atomic_store_n(&p->par_err, ret, __ATOMIC_RELEASE);
+                    if (ret != NICS_OK) __atomic_store_n(&err_slot[ep], ret, __ATOMIC_RELEASE);
                 }
             }
             cmf_barrier(p, nth);
-            if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+            if (__atomic_load_n(&err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+            ep ^= 1;
             continue;
         }
 
@@ -2960,11 +2971,12 @@ static void cmf_dp_worker_entry(NicsLUContext *ctx, int tid)
                     p->dp_k1_cur = k1;
                     p->dp_k0_cur = c_upd;
                     p->dp_bs_lim_cur = bs_lim;
-                    if (ret != NICS_OK) __atomic_store_n(&p->par_err, ret, __ATOMIC_RELEASE);
+                    if (ret != NICS_OK) __atomic_store_n(&err_slot[ep], ret, __ATOMIC_RELEASE);
                 }
             }
             cmf_barrier(p, nth);
-            if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+            if (__atomic_load_n(&err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+            ep ^= 1;
 
             _uint_t k1 = p->dp_k1_cur;
             _uint_t c_upd = p->dp_k0_cur;
@@ -2995,11 +3007,12 @@ static void cmf_dp_worker_entry(NicsLUContext *ctx, int tid)
         if (tid == 0)
         {
             int ret = cmf_dp_extract_front(sn, Fr, Fi, bs_eff_loc, p->dp_bs_lim_cur, F, ld);
-            if (ret != NICS_OK) __atomic_store_n(&p->par_err, ret, __ATOMIC_RELEASE);
+            if (ret != NICS_OK) __atomic_store_n(&err_slot[ep], ret, __ATOMIC_RELEASE);
         }
         /* Always synchronize before checking par_err or overwriting dp_*_cur in front s+1 */
         cmf_barrier(p, nth);
-        if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+        if (__atomic_load_n(&err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+        ep ^= 1;
     }
 }
 
@@ -3092,16 +3105,19 @@ void nics_mf_worker_complex_entry(NicsLUContext *ctx, int tid)
         if (tid < half)
             cmf_run_spine_range(ctx, p, 0, p->spine_split, p->spine_M, tid, half,
                                 &p->team_bar_cnt[0], &p->team_bar_gen[0], &p->team_bar_waiters[0],
+                                p->team_par_err[0],
                                 ax, check_stab);
         else
             cmf_run_spine_range(ctx, p, p->spine_split, p->n_spine, p->spine_M2, tid - half, nth - half,
                                 &p->team_bar_cnt[1], &p->team_bar_gen[1], &p->team_bar_waiters[1],
+                                p->team_par_err[1],
                                 ax, check_stab);
     }
     else
     {
         cmf_run_spine_range(ctx, p, 0, p->n_spine, p->spine_M, tid, nth,
                             &p->par_bar_cnt, &p->par_bar_gen, &p->par_bar_waiters,
+                            p->team_par_err[0],
                             ax, check_stab);
     }
 }
@@ -3188,10 +3204,18 @@ int nics_mf_factor_complex_parallel(NicsLUContext *ctx, const _double_t *ax, int
     p->team_bar_gen[0] = 0; p->team_bar_gen[1] = 0;
     p->team_bar_waiters[0] = 0; p->team_bar_waiters[1] = 0;
     p->par_err = NICS_OK;
+    p->team_par_err[0][0] = NICS_OK; p->team_par_err[0][1] = NICS_OK;
+    p->team_par_err[1][0] = NICS_OK; p->team_par_err[1][1] = NICS_OK;
     p->par_sing_row = 0;
 
     ret = nics_parallel_dispatch(ctx, NICS_JOB_MF_CPLX);
     if (ret != NICS_OK) return ret;
+    if (p->par_err == NICS_OK)
+    {
+        for (int t = 0; t < 2 && p->par_err == NICS_OK; ++t)
+            for (int e = 0; e < 2 && p->par_err == NICS_OK; ++e)
+                if (p->team_par_err[t][e] != NICS_OK) p->par_err = p->team_par_err[t][e];
+    }
     if (p->par_err != NICS_OK)
     {
         if (!p->dp_mode && p->par_err == NICS_ERR_NUM_SINGULAR &&
@@ -3211,7 +3235,14 @@ int nics_mf_factor_complex_parallel(NicsLUContext *ctx, const _double_t *ax, int
                 p->par_bar_gen = 0;
                 p->par_bar_waiters = 0;
                 p->par_err = NICS_OK;
+                p->team_par_err[0][0] = NICS_OK; p->team_par_err[0][1] = NICS_OK;
+                p->team_par_err[1][0] = NICS_OK; p->team_par_err[1][1] = NICS_OK;
                 ret = nics_parallel_dispatch(ctx, NICS_JOB_MF_CPLX);
+                if (ret == NICS_OK && p->par_err == NICS_OK)
+                {
+                    if (p->team_par_err[0][0] != NICS_OK) p->par_err = p->team_par_err[0][0];
+                    else if (p->team_par_err[0][1] != NICS_OK) p->par_err = p->team_par_err[0][1];
+                }
                 if (ret == NICS_OK && p->par_err == NICS_OK)
                 {
                     ctx->total_factor_flops = p->total_flops;
@@ -5866,8 +5897,10 @@ static void cmf32_run_spine_range(
     _uint_t sp_begin, _uint_t sp_end,
     float *buf_M, int tid, int nth,
     volatile int *bar_cnt, volatile int *bar_gen, volatile int *bar_waiters,
+    volatile int *err_slot,
     const double *ax, int check_stab)
 {
+    int ep = 0;
     for (_uint_t sp = sp_begin; sp < sp_end; ++sp)
     {
         _uint_t s = p->spine_list[sp];
@@ -5887,12 +5920,12 @@ static void cmf32_run_spine_range(
             {
                 for (_uint_t bsp = sp; bsp < sp_burst_end; ++bsp)
                 {
-                    if (__atomic_load_n(&p->par_err, __ATOMIC_RELAXED) != NICS_OK) break;
+                    if (__atomic_load_n(&err_slot[ep], __ATOMIC_RELAXED) != NICS_OK) break;
                     _uint_t bsid = p->spine_list[bsp];
                     const NicsCMFSN *bsn = &p->sns[bsid];
                     float *cc_local[128];
                     float **cc = (bsn->n_child <= 128U) ? cc_local : (float **)malloc((size_t)bsn->n_child * sizeof(float *));
-                    if (!cc) { __atomic_store_n(&p->par_err, NICS_ERR_OOM, __ATOMIC_RELEASE); break; }
+                    if (!cc) { __atomic_store_n(&err_slot[ep], NICS_ERR_OOM, __ATOMIC_RELEASE); break; }
                     for (_uint_t ci = 0; ci < bsn->n_child; ++ci)
                         cc[ci] = p->sns[p->children[bsn->ch_off + ci]].f32_spine_cb;
                     _uint_t sr = 0;
@@ -5901,14 +5934,15 @@ static void cmf32_run_spine_range(
                     if (ret != NICS_OK)
                     {
                         int exp = NICS_OK;
-                        if (__atomic_compare_exchange_n(&p->par_err, &exp, ret, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                        if (__atomic_compare_exchange_n(&err_slot[ep], &exp, ret, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                             p->par_sing_row = sr;
                         break;
                     }
                 }
             }
             if (nth > 1) nics_fast_barrier_wait(bar_cnt, bar_gen, bar_waiters, nth);
-            if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+            if (__atomic_load_n(&err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+            ep ^= 1;
             sp = sp_burst_end - 1U;
             continue;
         }
@@ -5917,7 +5951,7 @@ static void cmf32_run_spine_range(
         {
             float *cc_local[128];
             float **cc = (sn->n_child <= 128U) ? cc_local : (float **)malloc((size_t)sn->n_child * sizeof(float *));
-            if (!cc) __atomic_store_n(&p->par_err, NICS_ERR_OOM, __ATOMIC_RELEASE);
+            if (!cc) __atomic_store_n(&err_slot[ep], NICS_ERR_OOM, __ATOMIC_RELEASE);
             else
             {
                 for (_uint_t ci = 0; ci < sn->n_child; ++ci)
@@ -5927,7 +5961,8 @@ static void cmf32_run_spine_range(
             }
         }
         if (nth > 1) nics_fast_barrier_wait(bar_cnt, bar_gen, bar_waiters, nth);
-        if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+        if (__atomic_load_n(&err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+        ep ^= 1;
 
         _uint_t *piv_loc = p->piv_all ? (p->piv_all + sn->s0) : NULL;
         for (k0 = 0; k0 < bs; k0 += PB)
@@ -5942,12 +5977,13 @@ static void cmf32_run_spine_range(
                 if (ret != NICS_OK)
                 {
                     int exp = NICS_OK;
-                    if (__atomic_compare_exchange_n(&p->par_err, &exp, ret, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                    if (__atomic_compare_exchange_n(&err_slot[ep], &exp, ret, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                         p->par_sing_row = sr;
                 }
             }
             nics_fast_barrier_wait(bar_cnt, bar_gen, bar_waiters, nth);
-            if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+            if (__atomic_load_n(&err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+            ep ^= 1;
 
             if (k1 < F)
             {
@@ -5968,7 +6004,7 @@ static void cmf32_run_spine_range(
                             if (!isfinite(pabs2) || pabs2 == 0.0)
                             {
                                 int exp = NICS_OK;
-                                if (__atomic_compare_exchange_n(&p->par_err, &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                if (__atomic_compare_exchange_n(&err_slot[ep], &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                                     p->par_sing_row = ctx->row_perm[sn->s0 + kk];
                                 break;
                             }
@@ -5980,7 +6016,7 @@ static void cmf32_run_spine_range(
                                 if (!isfinite(av2) || av2 > thr2)
                                 {
                                     int exp = NICS_OK;
-                                    if (__atomic_compare_exchange_n(&p->par_err, &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                    if (__atomic_compare_exchange_n(&err_slot[ep], &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                                         p->par_sing_row = ctx->row_perm[sn->s0 + kk];
                                     break;
                                 }
@@ -5990,7 +6026,8 @@ static void cmf32_run_spine_range(
                 }
             }
             nics_fast_barrier_wait(bar_cnt, bar_gen, bar_waiters, nth);
-            if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+            if (__atomic_load_n(&err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+            ep ^= 1;
 
             if (k1 < F)
             {
@@ -6073,16 +6110,19 @@ void nics_cmf32_worker_entry(NicsLUContext *ctx, int tid)
         if (tid < half)
             cmf32_run_spine_range(ctx, p, 0, p->spine_split, p->f32_spine_M, tid, half,
                                   &p->team_bar_cnt[0], &p->team_bar_gen[0], &p->team_bar_waiters[0],
+                                  p->team_par_err[0],
                                   ax, check_stab);
         else
             cmf32_run_spine_range(ctx, p, p->spine_split, p->n_spine, p->f32_spine_M2, tid - half, nth - half,
                                   &p->team_bar_cnt[1], &p->team_bar_gen[1], &p->team_bar_waiters[1],
+                                  p->team_par_err[1],
                                   ax, check_stab);
     }
     else
     {
         cmf32_run_spine_range(ctx, p, 0, p->n_spine, p->f32_spine_M, tid, nth,
                               &p->par_bar_cnt, &p->par_bar_gen, &p->par_bar_waiters,
+                              p->team_par_err[0],
                               ax, check_stab);
     }
     cmf32_leave_ftz_daz(old_csr);
@@ -6166,10 +6206,18 @@ int nics_cmf32_factor_parallel(NicsLUContext *ctx, const _double_t *ax, int thre
     p->team_bar_gen[0] = 0; p->team_bar_gen[1] = 0;
     p->team_bar_waiters[0] = 0; p->team_bar_waiters[1] = 0;
     p->par_err = NICS_OK;
+    p->team_par_err[0][0] = NICS_OK; p->team_par_err[0][1] = NICS_OK;
+    p->team_par_err[1][0] = NICS_OK; p->team_par_err[1][1] = NICS_OK;
     p->par_sing_row = 0;
 
     ret = nics_parallel_dispatch(ctx, NICS_JOB_CMF32);
     if (ret != NICS_OK) return ret;
+    if (p->par_err == NICS_OK)
+    {
+        for (int t = 0; t < 2 && p->par_err == NICS_OK; ++t)
+            for (int e = 0; e < 2 && p->par_err == NICS_OK; ++e)
+                if (p->team_par_err[t][e] != NICS_OK) p->par_err = p->team_par_err[t][e];
+    }
     if (p->par_err != NICS_OK) return p->par_err;
 
     ctx->total_factor_flops = p->total_flops;

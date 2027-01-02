@@ -504,6 +504,9 @@ typedef struct NicsLUContext
     int              mf32_active;
     int              mf32_disabled;
     int              mf32_verified;
+
+    /* Opt-in Track B solve-only reuse state (hyperlu_reuse_solve.c) */
+    void            *reuse_state;
 } NicsLUContext;
 
 /* Inline helpers */
@@ -797,12 +800,19 @@ int  nics_inc_mwb_active(const NicsLUContext *ctx);
 void nics_inc_mwb_apply_y(const NicsLUContext *ctx, double *y);
 int  nics_inc_materialize_if_wb(NicsLUContext *ctx);
 int  nics_inc_try_refactor(NicsLUContext *ctx, const _double_t *csr_ax, int use_t, int *handled);
+int  nics_inc_try_fast_lowrank(NicsLUContext *ctx, const _double_t *csr_ax, int use_t, int *handled);
+
+/* Opt-in Track B solve-only reuse engine (hyperlu_reuse_solve.c) */
+void nics_reuse_solve_free(NicsLUContext *ctx);
+void nics_reuse_solve_on_factor(NicsLUContext *ctx, double fac_sec);
+void nics_reuse_solve_record_x(NicsLUContext *ctx, const _double_t *x, double sol_sec);
 
 /* Parallel dispatcher (nicslu_parallel.c) */
 int  nics_parallel_dispatch(NicsLUContext *ctx, NicsJobType job);
 void nics_worker_main_entry(NicsThreadWork *ws);
 
 /* Solve / diagnostics (nicslu_solve.c) */
+int  nics_ensure_solve_bufs(NicsLUContext *ctx);
 int  nics_solve_real(NicsLUContext *ctx, const _double_t *b, _double_t *x);
 int  nics_solve_complex(NicsLUContext *ctx, const _double_t *b, _double_t *x);
 int  nics_solve_base(NicsLUContext *ctx, const _double_t *b, _double_t *x);

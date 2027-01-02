@@ -47,10 +47,10 @@ static struct {
 /* --- CKTSO symbols --- */
 typedef void *ICktsoSolver;
 typedef int (*ck_create_t)(ICktsoSolver *, int **, const long long **);
-typedef int (*ck_analyze_t)(ICktsoSolver, int, const int *, const int *, const double *, int);
-typedef int (*ck_factor_t)(ICktsoSolver, const double *, int);
+typedef int (*ck_analyze_t)(ICktsoSolver, bool, int, const int *, const int *, const double *, int);
+typedef int (*ck_factor_t)(ICktsoSolver, const double *, bool);
 typedef int (*ck_refactor_t)(ICktsoSolver, const double *);
-typedef int (*ck_solve_t)(ICktsoSolver, const double *, double *, int, int);
+typedef int (*ck_solve_t)(ICktsoSolver, const double *, double *, bool, bool);
 typedef int (*ck_destroy_t)(ICktsoSolver);
 
 static struct {
@@ -348,42 +348,41 @@ static void run_cktso(const SSMat *m, const char *tag, const int *tlist, int nt,
         goto cleanup_buf;
     }
 
-    ICktsoSolver s = NULL;
-    int *iparm = NULL;
-    const long long *oparm = NULL;
-    if (ck_api.create(&s, &iparm, &oparm) != 0) {
-        for (int ti = 0; ti < nt; ++ti)
-            for (int si = 0; si < nsc; ++si)
-                emit_err_row(tag, m, "CKTSO", 0, tlist[ti], &scens[si], -1.0, -1.0, "INIT_ERR");
-        goto cleanup_buf;
-    }
-    iparm[0] = 1;
-
-    double t0 = ss_now_sec();
-    int ret = ck_api.analyze(s, m->n, m->ap, m->ai, m->ax, m->is_cplx ? 1 : 0);
-    double ana_ms = (ss_now_sec() - t0) * 1e3;
-    if (ret != 0) {
-        for (int ti = 0; ti < nt; ++ti)
-            for (int si = 0; si < nsc; ++si)
-                emit_err_row(tag, m, "CKTSO", 0, tlist[ti], &scens[si], ana_ms, -1.0, "ANA_ERR");
-        goto destroy;
-    }
-
     for (int ti = 0; ti < nt; ++ti) {
         int T = tlist[ti];
+        ICktsoSolver s = NULL;
+        int *iparm = NULL;
+        const long long *oparm = NULL;
+        if (ck_api.create(&s, &iparm, &oparm) != 0) {
+            for (int si = 0; si < nsc; ++si)
+                emit_err_row(tag, m, "CKTSO", 0, T, &scens[si], -1.0, -1.0, "INIT_ERR");
+            continue;
+        }
+        iparm[0] = 1;
+
+        double t0 = ss_now_sec();
+        int ret = ck_api.analyze(s, m->is_cplx != 0, m->n, m->ap, m->ai, m->ax, T);
+        double ana_ms = (ss_now_sec() - t0) * 1e3;
+        if (ret != 0) {
+            for (int si = 0; si < nsc; ++si)
+                emit_err_row(tag, m, "CKTSO", 0, T, &scens[si], ana_ms, -1.0, "ANA_ERR");
+            ck_api.destroy(s);
+            continue;
+        }
+
         for (int si = 0; si < nsc; ++si) {
             const SSReuseScenario *sc = &scens[si];
             memcpy(ax_cur, m->ax, n_val * sizeof(double));
             ss_make_rhs_ax(m, ax_cur, 0, b);
 
             t0 = ss_now_sec();
-            ret = ck_api.factor(s, ax_cur, T);
+            ret = ck_api.factor(s, ax_cur, true);
             double f0_ms = (ss_now_sec() - t0) * 1e3;
             if (ret != 0) {
                 emit_err_row(tag, m, "CKTSO", 0, T, sc, ana_ms, -1.0, "FAIL");
                 continue;
             }
-            if (ck_api.solve(s, b, x, 0, 1) != 0) {
+            if (ck_api.solve(s, b, x, false, false) != 0) {
                 emit_err_row(tag, m, "CKTSO", 0, T, sc, ana_ms, f0_ms, "FAIL");
                 continue;
             }
@@ -406,14 +405,14 @@ static void run_cktso(const SSMat *m, const char *tag, const int *tlist, int nt,
                 double dt_rf = (ss_now_sec() - ts) * 1e3;
                 if (ret != 0) {
                     ts = ss_now_sec();
-                    ret = ck_api.factor(s, ax_cur, T);
+                    ret = ck_api.factor(s, ax_cur, false);
                     dt_rf += (ss_now_sec() - ts) * 1e3;
                     did_fb = 1;
                     fallbacks++;
                     if (ret != 0) { failed = 1; break; }
                 }
                 ts = ss_now_sec();
-                ret = ck_api.solve(s, b, x, 0, 1);
+                ret = ck_api.solve(s, b, x, false, false);
                 double dt_sol = (ss_now_sec() - ts) * 1e3;
                 if (ret != 0) { failed = 1; break; }
 
@@ -421,13 +420,13 @@ static void run_cktso(const SSMat *m, const char *tag, const int *tlist, int nt,
                 if (!isfinite(res)) res = 1e9;
                 if (!(res < 1e-8) && !did_fb) {
                     ts = ss_now_sec();
-                    ret = ck_api.factor(s, ax_cur, T);
+                    ret = ck_api.factor(s, ax_cur, false);
                     dt_rf += (ss_now_sec() - ts) * 1e3;
                     fallbacks++;
                     if (ret != 0) { failed = 1; break; }
 
                     ts = ss_now_sec();
-                    ret = ck_api.solve(s, b, x, 0, 1);
+                    ret = ck_api.solve(s, b, x, false, false);
                     dt_sol += (ss_now_sec() - ts) * 1e3;
                     if (ret != 0) { failed = 1; break; }
 
@@ -448,10 +447,9 @@ static void run_cktso(const SSMat *m, const char *tag, const int *tlist, int nt,
                             chg_row_sum, chg_nnz_sum, ana_ms, f0_ms, rf_times,
                             rf_sum, sol_sum, fallbacks, max_relres, failed);
         }
+        ck_api.destroy(s);
     }
 
-destroy:
-    ck_api.destroy(s);
 cleanup_buf:
     ss_reuse_scratch_free(&scr);
     free(rf_times); free(x); free(b); free(ax_cur);

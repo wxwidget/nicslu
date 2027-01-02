@@ -495,6 +495,7 @@ typedef struct {
     int         par_check_stab;
     _uint_t     par_sing_row;
     volatile int par_err;
+    volatile int par_err_slot[2];
     _Alignas(64) _uint_t par_sub_next;
     _Alignas(64) _uint_t par_tile_next;
     _Alignas(64) int     par_bar_cnt;
@@ -1962,6 +1963,7 @@ void nics_mf_worker_real_ext_entry(NicsLUContext *ctx, int tid)
     if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK || p->n_spine == 0)
         return;
 
+    int ep = 0;
     for (_uint_t sp = 0; sp < p->n_spine; ++sp)
     {
         _uint_t s = p->spine_list[sp];
@@ -1976,7 +1978,7 @@ void nics_mf_worker_real_ext_entry(NicsLUContext *ctx, int tid)
             {
                 double *cc_local[128];
                 double **cc = (sn->n_child <= 128) ? cc_local : (double **)malloc((size_t)sn->n_child * sizeof(double *));
-                if (!cc) __atomic_store_n(&p->par_err, NICS_ERR_OOM, __ATOMIC_RELEASE);
+                if (!cc) __atomic_store_n(&p->par_err_slot[ep], NICS_ERR_OOM, __ATOMIC_RELEASE);
                 else
                 {
                     _uint_t sr = 0;
@@ -1988,24 +1990,25 @@ void nics_mf_worker_real_ext_entry(NicsLUContext *ctx, int tid)
                     {
                         _uint_t k1 = (k0 + PB > bs) ? bs : (k0 + PB);
                         int ret = rmfe_factor_panel_cols(ctx, sn, F, k0, k1, check_stab, &sr);
-                        if (ret != NICS_OK) { p->par_sing_row = sr; __atomic_store_n(&p->par_err, ret, __ATOMIC_RELEASE); break; }
+                        if (ret != NICS_OK) { p->par_sing_row = sr; __atomic_store_n(&p->par_err_slot[ep], ret, __ATOMIC_RELEASE); break; }
                         rmfe_dtrsm_u(F, ld, k0, k1 - k0, k1, dim);
                         if (check_stab)
                         {
                             ret = rmfe_check_u_row_stab(ctx, sn, F, k0, k1, &sr);
-                            if (ret != NICS_OK) { p->par_sing_row = sr; __atomic_store_n(&p->par_err, ret, __ATOMIC_RELEASE); break; }
+                            if (ret != NICS_OK) { p->par_sing_row = sr; __atomic_store_n(&p->par_err_slot[ep], ret, __ATOMIC_RELEASE); break; }
                         }
                         rmfe_dgemm_sub(F + (size_t)k1 * ld + k1, ld,
                                        F + (size_t)k1 * ld + k0, ld,
                                        F + (size_t)k0 * ld + k1, ld,
                                        0, dim - k1, 0, dim - k1, k1 - k0);
                     }
-                    if (__atomic_load_n(&p->par_err, __ATOMIC_RELAXED) == NICS_OK)
+                    if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_RELAXED) == NICS_OK)
                         rmfe_extract_factors_and_cb(ctx, p, sn, F, sn->spine_cb);
                 }
             }
             rmfe_barrier(p, nth);
-            if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+            if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+            ep ^= 1;
             continue;
         }
 
@@ -2103,11 +2106,12 @@ void nics_mf_worker_real_ext_entry(NicsLUContext *ctx, int tid)
                 if (ret != NICS_OK)
                 {
                     p->par_sing_row = sr;
-                    __atomic_store_n(&p->par_err, ret, __ATOMIC_RELEASE);
+                    __atomic_store_n(&p->par_err_slot[ep], ret, __ATOMIC_RELEASE);
                 }
             }
             rmfe_barrier(p, nth);
-            if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+            if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+            ep ^= 1;
 
             if (k1 < dim)
             {
@@ -2126,7 +2130,7 @@ void nics_mf_worker_real_ext_entry(NicsLUContext *ctx, int tid)
                             if (check_stab && fabs(lv) > 1e7)
                             {
                                 int exp = NICS_OK;
-                                if (__atomic_compare_exchange_n(&p->par_err, &exp, NICS_ERR_NUM_SINGULAR, 0,
+                                if (__atomic_compare_exchange_n(&p->par_err_slot[ep], &exp, NICS_ERR_NUM_SINGULAR, 0,
                                                                 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                                     p->par_sing_row = ctx->row_perm[sn->s0 + k];
                                 break;
@@ -2161,7 +2165,7 @@ void nics_mf_worker_real_ext_entry(NicsLUContext *ctx, int tid)
                                     if (fabs(fk[c]) > thr)
                                     {
                                         int exp = NICS_OK;
-                                        if (__atomic_compare_exchange_n(&p->par_err, &exp, NICS_ERR_NUM_SINGULAR, 0,
+                                        if (__atomic_compare_exchange_n(&p->par_err_slot[ep], &exp, NICS_ERR_NUM_SINGULAR, 0,
                                                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                                             p->par_sing_row = ctx->row_perm[sn->s0 + k];
                                         break;
@@ -2173,7 +2177,8 @@ void nics_mf_worker_real_ext_entry(NicsLUContext *ctx, int tid)
                 }
             }
             rmfe_barrier(p, nth);
-            if (__atomic_load_n(&p->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+            if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+            ep ^= 1;
 
             if (k1 < dim)
             {
@@ -2301,10 +2306,17 @@ int nics_mf_factor_real_ext_parallel(NicsLUContext *ctx, const _double_t *ax, in
     p->par_bar_gen = 0;
     p->par_bar_waiters = 0;
     p->par_err = NICS_OK;
+    p->par_err_slot[0] = NICS_OK;
+    p->par_err_slot[1] = NICS_OK;
     p->par_sing_row = 0;
 
     ret = nics_parallel_dispatch(ctx, NICS_JOB_MF_REAL_EXT);
     if (ret != NICS_OK) return ret;
+    if (p->par_err == NICS_OK)
+    {
+        if (p->par_err_slot[0] != NICS_OK) p->par_err = p->par_err_slot[0];
+        else if (p->par_err_slot[1] != NICS_OK) p->par_err = p->par_err_slot[1];
+    }
     if (p->par_err != NICS_OK)
     {
         ctx->stat[18] = (double)p->par_sing_row;

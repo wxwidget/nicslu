@@ -34,7 +34,7 @@ bench_cktso: bench_cktso.c mm_loader.h
 	$(CC) -O3 $< -o $@ -ldl -lm
 
 bench_reuse: bench_reuse.c mm_loader.h $(LIB_DIR)/build/libhyperlu.a
-	$(CC) -O3 -Wall -Wextra -I$(INC_DIR) $< $(LIB_DIR)/build/libhyperlu.a -o $@ -pthread -lm
+	$(CC) -O3 -Wall -Wextra -I$(INC_DIR) -I.. $< $(LIB_DIR)/build/libhyperlu.a -o $@ -pthread -lm
 
 bench_reuse_suitesparse: bench_reuse_suitesparse.c mm_loader.h
 	$(CC) -O3 -Wall -Wextra $< -o $@ -lklu -lumfpack -lamd -lcolamd -lbtf -lcholmod -lsuitesparseconfig -lblas -lm

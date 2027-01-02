@@ -106,6 +106,7 @@ typedef struct NicsMFPlan
     _Alignas(64) volatile int par_barrier_gen;
     _Alignas(64) volatile int par_barrier_waiters;
     _Alignas(64) volatile int par_error;
+    _Alignas(64) volatile int par_err_slot[2];
     _uint_t      par_sing_row;
     const double *par_ax;
     double      *shared_M;
@@ -1586,6 +1587,8 @@ int nics_mf_factor_serial(NicsLUContext *ctx, const _double_t *ax)
 
     p->par_ax = ax;
     p->par_error = NICS_OK;
+    p->par_err_slot[0] = NICS_OK;
+    p->par_err_slot[1] = NICS_OK;
 
     /* Run full elimination forest on worker 0's L2-hot LIFO stack with AVX-512/AVX2 extend-add */
     for (i = 0; i < p->nsn; ++i)
@@ -1785,21 +1788,37 @@ static inline void mf_extend_add_rows(
     }
 }
 
+static inline void mf_record_err(NicsMFPlan *p, int ep, int rc, int has_sr, _uint_t sr)
+{
+    int exp = NICS_OK;
+    if (__atomic_compare_exchange_n(&p->par_err_slot[ep], &exp, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) && has_sr)
+        p->par_sing_row = sr;
+}
+
+static inline void mf_merge_err(NicsMFPlan *p)
+{
+    if (p->par_error == NICS_OK)
+    {
+        if (p->par_err_slot[0] != NICS_OK) p->par_error = p->par_err_slot[0];
+        else if (p->par_err_slot[1] != NICS_OK) p->par_error = p->par_err_slot[1];
+    }
+}
+
 void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
 {
     NicsMFPlan *p = (NicsMFPlan *)ctx->mf_plan;
     int n_act = ctx->workers_active;
     int my_gen = 0;
+    int ep = 0;
     int check_stab = ctx->par_check_piv_stab;
     const double *ax = p->par_ax;
     _uint_t i;
 
     if (mf_ensure_worker_bufs(p, tid, p->max_sub_cb, p->max_front_d) != NICS_OK)
-    {
-        int exp = NICS_OK;
-        __atomic_compare_exchange_n(&p->par_error, &exp, NICS_ERR_OOM, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    }
+        mf_record_err(p, ep, NICS_ERR_OOM, 0, 0);
     mf_barrier_wait(p, n_act, &my_gen);
+    if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+    ep ^= 1;
 
     int pmode = p->par_partial_mode;
     int skip_clean_subs = (pmode == 2 || pmode == 3 || (pmode == 1 && p->sub_cbs_valid));
@@ -1814,7 +1833,7 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
         NicsMFSN *sn;
         size_t sp_out = 0;
         int rc;
-        if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+        if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_RELAXED) != NICS_OK) break;
         idx = __atomic_fetch_add(&p->par_next_sub, 1, __ATOMIC_RELAXED);
         if (idx >= sub_limit) break;
         s = skip_clean_subs ? p->dirty_subs[idx] : p->subtrees[idx];
@@ -1822,8 +1841,7 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
         rc = mf_run_subtree(ctx, p, s, tid, ax, check_stab, 0, &sp_out);
         if (rc != NICS_OK)
         {
-            int exp = NICS_OK;
-            __atomic_compare_exchange_n(&p->par_error, &exp, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            mf_record_err(p, ep, rc, 0, 0);
             break;
         }
         if (sn->m > 0 && sn->spine_cb)
@@ -1835,6 +1853,8 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
     {
         int synced = 1;
         mf_barrier_wait(p, n_act, &my_gen);
+        if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+        ep ^= 1;
         for (i = 0; i < p->n_spine; ++i)
         {
             _uint_t s = p->spine_order[i];
@@ -1850,7 +1870,7 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
 
             if (!is_par)
             {
-                if (tid == 0 && __atomic_load_n(&p->par_error, __ATOMIC_RELAXED) == NICS_OK)
+                if (tid == 0 && __atomic_load_n(&p->par_err_slot[ep], __ATOMIC_RELAXED) == NICS_OK)
                 {
                     _uint_t ci, r;
                     int rc;
@@ -1868,10 +1888,7 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
                     }
                     rc = mf_panel_and_copy(ctx, p, sn, M, ld, ax, check_stab, &p->par_sing_row);
                     if (rc != NICS_OK)
-                    {
-                        int exp = NICS_OK;
-                        __atomic_compare_exchange_n(&p->par_error, &exp, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-                    }
+                        mf_record_err(p, ep, rc, 0, 0);
                     else if (m > 0 && dst_cb)
                     {
                         _uint_t last_b0 = (bs > 0) ? (((bs - 1U) / 32U) * 32U) : 0;
@@ -1887,8 +1904,12 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
                 continue;
             }
 
-            if (!synced) mf_barrier_wait(p, n_act, &my_gen);
-            if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+            if (!synced)
+            {
+                mf_barrier_wait(p, n_act, &my_gen);
+                if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) break;
+                ep ^= 1;
+            }
 
         /* 1. Parallel zero of front M */
         {
@@ -1957,7 +1978,6 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
 
             /* Ensure assembly / previous panel DGEMM is complete before thread 0 factors D11 */
             mf_barrier_wait(p, n_act, &my_gen);
-            if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
 
             if (tid == 0)
             {
@@ -1978,24 +1998,18 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
                         }
                         if (apiv == 0.0 || apiv < 1e-12 * rmax)
                         {
-                            int exp = NICS_OK;
-                            p->par_sing_row = ctx->row_perm[sn->s0 + b];
-                            __atomic_compare_exchange_n(&p->par_error, &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                            mf_record_err(p, ep, NICS_ERR_NUM_SINGULAR, 1, ctx->row_perm[sn->s0 + b]);
                             break;
                         }
                     }
                     else if (apiv == 0.0)
                     {
-                        int exp = NICS_OK;
-                        p->par_sing_row = ctx->row_perm[sn->s0 + b];
-                        __atomic_compare_exchange_n(&p->par_error, &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                        mf_record_err(p, ep, NICS_ERR_NUM_SINGULAR, 1, ctx->row_perm[sn->s0 + b]);
                         break;
                     }
                     if (nics_is_bad_double(piv))
                     {
-                        int exp = NICS_OK;
-                        p->par_sing_row = ctx->row_perm[sn->s0 + b];
-                        __atomic_compare_exchange_n(&p->par_error, &exp, NICS_ERR_ABNORMAL_VAL, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                        mf_record_err(p, ep, NICS_ERR_ABNORMAL_VAL, 1, ctx->row_perm[sn->s0 + b]);
                         break;
                     }
                     inv = 1.0 / piv;
@@ -2020,7 +2034,8 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
             }
 
             mf_barrier_wait(p, n_act, &my_gen);
-            if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+            if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) break;
+            ep ^= 1;
 
             if (b1 < F)
             {
@@ -2116,9 +2131,7 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
                                 {
                                     if (fabs(u_b[c]) > thr)
                                     {
-                                        int exp = NICS_OK;
-                                        p->par_sing_row = ctx->row_perm[sn->s0 + b];
-                                        __atomic_compare_exchange_n(&p->par_error, &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                                        mf_record_err(p, ep, NICS_ERR_NUM_SINGULAR, 1, ctx->row_perm[sn->s0 + b]);
                                         break;
                                     }
                                 }
@@ -2128,7 +2141,8 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
                 }
 
                 mf_barrier_wait(p, n_act, &my_gen);
-                if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+                if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) break;
+                ep ^= 1;
 
                 /* Parallel DGEMM: split rows [b1..F) in chunks of 6 (matches AVX-512F 6x24 micro-kernel!) */
                 {
@@ -2162,7 +2176,8 @@ void nics_mf_worker_entry(NicsLUContext *ctx, int tid)
 
         /* Parallel extraction of permanent D, U, L after final panel completes */
         mf_barrier_wait(p, n_act, &my_gen);
-        if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+        if (__atomic_load_n(&p->par_err_slot[0], __ATOMIC_ACQUIRE) != NICS_OK ||
+            __atomic_load_n(&p->par_err_slot[1], __ATOMIC_ACQUIRE) != NICS_OK) break;
         {
             _uint_t r;
             if (tid == 0)
@@ -2208,9 +2223,12 @@ int nics_mf_factor_parallel(NicsLUContext *ctx, const _double_t *ax, int threads
     p->par_barrier_gen = 0;
     p->par_barrier_waiters = 0;
     p->par_error = NICS_OK;
+    p->par_err_slot[0] = NICS_OK;
+    p->par_err_slot[1] = NICS_OK;
     ctx->active_threads = threads;
 
     nics_parallel_dispatch(ctx, NICS_JOB_MF_REAL);
+    mf_merge_err(p);
     if (p->par_error != NICS_OK)
     {
         p->sub_cbs_valid = 0;
@@ -2392,6 +2410,8 @@ int nics_mf_factor_partial_real(
     p->par_barrier_gen = 0;
     p->par_barrier_waiters = 0;
     p->par_error = NICS_OK;
+    p->par_err_slot[0] = NICS_OK;
+    p->par_err_slot[1] = NICS_OK;
 
     use_t = (threads > 1 && ctx->threads_created && ctx->pool_size > 1) ? threads : 1;
     if (use_t > ctx->pool_size) use_t = ctx->pool_size > 0 ? ctx->pool_size : 1;
@@ -2409,6 +2429,7 @@ int nics_mf_factor_partial_real(
         ctx->workers_active = old_wa;
     }
     p->par_partial_mode = 0;
+    mf_merge_err(p);
 
     if (p->par_error != NICS_OK)
     {
@@ -4675,16 +4696,20 @@ void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
     NicsMFPlan *p = (NicsMFPlan *)ctx->mf_plan;
     int n_act = ctx->workers_active;
     int my_gen = 0;
+    int ep = 0;
     const double *ax = p->par_ax;
     _uint_t i;
     unsigned int old_csr = mf32_enter_ftz_daz();
 
     if (mf32_ensure_worker_bufs(p, tid, p->max_sub_cb, p->max_front32_d) != NICS_OK)
-    {
-        int exp = NICS_OK;
-        __atomic_compare_exchange_n(&p->par_error, &exp, NICS_ERR_OOM, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    }
+        mf_record_err(p, ep, NICS_ERR_OOM, 0, 0);
     mf_barrier_wait(p, n_act, &my_gen);
+    if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK)
+    {
+        mf32_leave_ftz_daz(old_csr);
+        return;
+    }
+    ep ^= 1;
 
     int pmode = p->par_partial_mode;
     int skip_clean_subs = (pmode == 2 || pmode == 3 || (pmode == 1 && p->sub_cbs32_valid));
@@ -4697,7 +4722,7 @@ void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
         _uint_t s;
         NicsMFSN *sn;
         size_t sp_out = 0;
-        if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+        if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_RELAXED) != NICS_OK) break;
         idx = __atomic_fetch_add(&p->par_next_sub, 1, __ATOMIC_RELAXED);
         if (idx >= sub_limit) break;
         s = skip_clean_subs ? p->dirty_subs[idx] : p->subtrees[idx];
@@ -4705,8 +4730,7 @@ void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
         rc = mf32_run_subtree(ctx, p, s, tid, ax, 0, &sp_out);
         if (rc != NICS_OK)
         {
-            int exp = NICS_OK;
-            __atomic_compare_exchange_n(&p->par_error, &exp, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            mf_record_err(p, ep, rc, 0, 0);
             break;
         }
         if (sn->m > 0 && sn->spine_cb32)
@@ -4717,6 +4741,12 @@ void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
     {
         int synced = 1;
         mf_barrier_wait(p, n_act, &my_gen);
+        if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK)
+        {
+            mf32_leave_ftz_daz(old_csr);
+            return;
+        }
+        ep ^= 1;
         for (i = 0; i < p->n_spine; ++i)
         {
             _uint_t s = p->spine_order[i];
@@ -4732,7 +4762,7 @@ void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
 
             if (!is_par)
             {
-                if (tid == 0 && __atomic_load_n(&p->par_error, __ATOMIC_RELAXED) == NICS_OK)
+                if (tid == 0 && __atomic_load_n(&p->par_err_slot[ep], __ATOMIC_RELAXED) == NICS_OK)
                 {
                     _uint_t ci, r;
                     int rc = NICS_OK;
@@ -4773,10 +4803,7 @@ void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
                         rc = mf32_panel_and_copy(ctx, p, sn, M, ld, &p->par_sing_row);
                     }
                     if (rc != NICS_OK)
-                    {
-                        int exp = NICS_OK;
-                        __atomic_compare_exchange_n(&p->par_error, &exp, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-                    }
+                        mf_record_err(p, ep, rc, 0, 0);
                     else if (m > 0 && dst_cb)
                     {
                         _uint_t last_b0 = (bs > 0) ? (((bs - 1U) / 32U) * 32U) : 0;
@@ -4792,8 +4819,12 @@ void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
                 continue;
             }
 
-            if (!synced) mf_barrier_wait(p, n_act, &my_gen);
-            if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+            if (!synced)
+            {
+                mf_barrier_wait(p, n_act, &my_gen);
+                if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) break;
+                ep ^= 1;
+            }
 
             {
                 _uint_t z0 = ((_uint_t)tid * F) / (_uint_t)n_act;
@@ -4819,9 +4850,7 @@ void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
                         double v = ax[sc->ax_pos] * (dr[gr] * dc[gc]);
                         if (mf32_bad_input(v))
                         {
-                            int exp = NICS_OK;
-                            p->par_sing_row = ctx->row_perm[s0];
-                            __atomic_compare_exchange_n(&p->par_error, &exp, NICS_ERR_ABNORMAL_VAL, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                            mf_record_err(p, ep, NICS_ERR_ABNORMAL_VAL, 1, ctx->row_perm[s0]);
                             break;
                         }
                         M[(size_t)sc->r * ld + sc->c] = (float)v;
@@ -4835,9 +4864,7 @@ void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
                         double v = ax[sc->ax_pos];
                         if (mf32_bad_input(v))
                         {
-                            int exp = NICS_OK;
-                            p->par_sing_row = ctx->row_perm[sn->s0];
-                            __atomic_compare_exchange_n(&p->par_error, &exp, NICS_ERR_ABNORMAL_VAL, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                            mf_record_err(p, ep, NICS_ERR_ABNORMAL_VAL, 1, ctx->row_perm[sn->s0]);
                             break;
                         }
                         M[(size_t)sc->r * ld + sc->c] = (float)v;
@@ -4847,7 +4874,8 @@ void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
                 p->shared_ld = ld;
             }
             mf_barrier_wait(p, n_act, &my_gen);
-            if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+            if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) break;
+            ep ^= 1;
 
             {
                 _uint_t ci;
@@ -4885,7 +4913,6 @@ void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
                 if (b1 > bs) b1 = bs;
 
                 mf_barrier_wait(p, n_act, &my_gen);
-                if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
 
                 if (tid == 0)
                 {
@@ -4903,9 +4930,7 @@ void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
                         }
                         if (mf32_bad_pivot(piv, rmax))
                         {
-                            int exp = NICS_OK;
-                            p->par_sing_row = ctx->row_perm[sn->s0 + b];
-                            __atomic_compare_exchange_n(&p->par_error, &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                            mf_record_err(p, ep, NICS_ERR_NUM_SINGULAR, 1, ctx->row_perm[sn->s0 + b]);
                             break;
                         }
                         inv = 1.0f / piv;
@@ -4928,7 +4953,8 @@ void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
                 }
 
                 mf_barrier_wait(p, n_act, &my_gen);
-                if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+                if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) break;
+                ep ^= 1;
 
                 if (b1 < F)
                 {
@@ -4994,9 +5020,7 @@ void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
                                         float av = fabsf(u_b[c]);
                                         if (!isfinite(av) || av > thr)
                                         {
-                                            int exp = NICS_OK;
-                                            p->par_sing_row = ctx->row_perm[sn->s0 + b];
-                                            __atomic_compare_exchange_n(&p->par_error, &exp, NICS_ERR_NUM_SINGULAR, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                                            mf_record_err(p, ep, NICS_ERR_NUM_SINGULAR, 1, ctx->row_perm[sn->s0 + b]);
                                             break;
                                         }
                                     }
@@ -5006,7 +5030,8 @@ void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
                     }
 
                     mf_barrier_wait(p, n_act, &my_gen);
-                    if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+                    if (__atomic_load_n(&p->par_err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) break;
+                    ep ^= 1;
 
                     {
                         _uint_t nrow = F - b1;
@@ -5037,7 +5062,8 @@ void nics_mf32_worker_entry(NicsLUContext *ctx, int tid)
             }
 
             mf_barrier_wait(p, n_act, &my_gen);
-            if (__atomic_load_n(&p->par_error, __ATOMIC_RELAXED) != NICS_OK) break;
+            if (__atomic_load_n(&p->par_err_slot[0], __ATOMIC_ACQUIRE) != NICS_OK ||
+                __atomic_load_n(&p->par_err_slot[1], __ATOMIC_ACQUIRE) != NICS_OK) break;
             {
                 _uint_t r;
                 if (tid == 0)
@@ -5079,6 +5105,8 @@ int nics_mf32_factor_serial(NicsLUContext *ctx, const _double_t *ax)
 
     p->par_ax = ax;
     p->par_error = NICS_OK;
+    p->par_err_slot[0] = NICS_OK;
+    p->par_err_slot[1] = NICS_OK;
     old_csr = mf32_enter_ftz_daz();
     for (i = 0; i < p->nsn; ++i)
     {
@@ -5125,9 +5153,12 @@ int nics_mf32_factor_parallel(NicsLUContext *ctx, const _double_t *ax, int threa
     p->par_barrier_gen = 0;
     p->par_barrier_waiters = 0;
     p->par_error = NICS_OK;
+    p->par_err_slot[0] = NICS_OK;
+    p->par_err_slot[1] = NICS_OK;
     ctx->active_threads = threads;
 
     nics_parallel_dispatch(ctx, NICS_JOB_MF32_REAL);
+    mf_merge_err(p);
     if (p->par_error != NICS_OK)
     {
         p->sub_cbs32_valid = 0;
@@ -5253,6 +5284,8 @@ static int mf32_factor_partial_real(
     p->par_barrier_gen = 0;
     p->par_barrier_waiters = 0;
     p->par_error = NICS_OK;
+    p->par_err_slot[0] = NICS_OK;
+    p->par_err_slot[1] = NICS_OK;
 
     use_t = (threads > 1 && ctx->threads_created && ctx->pool_size > 1) ? threads : 1;
     if (use_t > ctx->pool_size) use_t = ctx->pool_size > 0 ? ctx->pool_size : 1;
@@ -5267,6 +5300,7 @@ static int mf32_factor_partial_real(
         ctx->workers_active = old_wa;
     }
     p->par_partial_mode = 0;
+    mf_merge_err(p);
 
     if (p->par_error != NICS_OK)
     {

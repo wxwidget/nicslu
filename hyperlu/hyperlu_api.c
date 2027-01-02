@@ -172,6 +172,7 @@ static void free_analysis_data(NicsLUContext *ctx)
 
     nics_free_supernodes(ctx);
     nics_inc_free(ctx);
+    nics_reuse_solve_free(ctx);
     free(ctx->lu_l_ap);     ctx->lu_l_ap = NULL;
     free(ctx->lu_l_ai);     ctx->lu_l_ai = NULL;
     free(ctx->lu_l_ax);     ctx->lu_l_ax = NULL;
@@ -1574,6 +1575,7 @@ FACTOR_DONE:
             if (ctx->first_factor_time == 0.0) ctx->first_factor_time = dt;
             nics_inc_commit_base(ctx, csr_ax, dt,
                                  (ctx->mf_valid && !ctx->mf_is_complex && !ctx->mf_is_ext && use_t > 1) ? 1 : 0);
+            if (ctx->reuse_state) nics_reuse_solve_on_factor(ctx, dt);
         }
         else
         {

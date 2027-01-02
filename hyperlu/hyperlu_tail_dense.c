@@ -67,6 +67,7 @@ typedef struct
     _Alignas(64) volatile int     bar_waiters;
     _Alignas(64) volatile _uint_t tile_next;
     _Alignas(64) volatile int     par_err;
+    _Alignas(64) volatile int     par_err_slot[2];
     _Alignas(64) volatile _uint_t par_sing;
     /* Per-panel pivot broadcast for parallel DLASWP */
     _uint_t  cur_k0, cur_k1;
@@ -831,7 +832,7 @@ int nics_td_build(NicsLUContext *ctx)
     return NICS_OK;
 }
 
-static void td_run_phase1_row_range(NicsLUContext *ctx, NicsTailDense *td, NicsThreadWork *ws, int nth)
+static void td_run_phase1_row_range(NicsLUContext *ctx, NicsTailDense *td, NicsThreadWork *ws, int nth, int *ep)
 {
     int tid = ws->tid;
     _uint_t s0 = td->s0;
@@ -850,7 +851,6 @@ static void td_run_phase1_row_range(NicsLUContext *ctx, NicsTailDense *td, NicsT
 
         if (tid == 0) __atomic_store_n(&td->tile_next, ls, __ATOMIC_RELAXED);
         td_barrier(td, nth);
-        if (__atomic_load_n(&td->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
 
         for (;;)
         {
@@ -864,7 +864,7 @@ static void td_run_phase1_row_range(NicsLUContext *ctx, NicsTailDense *td, NicsT
                 if (rc != NICS_OK)
                 {
                     int exp = NICS_OK;
-                    if (__atomic_compare_exchange_n(&td->par_err, &exp, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                    if (__atomic_compare_exchange_n(&td->par_err_slot[*ep], &exp, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
                         td->par_sing = ws->singular_row;
                     break;
                 }
@@ -872,6 +872,8 @@ static void td_run_phase1_row_range(NicsLUContext *ctx, NicsTailDense *td, NicsT
             }
         }
         td_barrier(td, nth);
+        if (__atomic_load_n(&td->par_err_slot[*ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+        *ep ^= 1;
     }
 
     if (pipe_start < s0)
@@ -882,25 +884,26 @@ static void td_run_phase1_row_range(NicsLUContext *ctx, NicsTailDense *td, NicsT
             __atomic_store_n(&td->tile_next, pipe_start, __ATOMIC_RELAXED);
         }
         td_barrier(td, nth);
-        if (__atomic_load_n(&td->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
 
         for (;;)
         {
             _uint_t pos = __atomic_fetch_add(&td->tile_next, 1, __ATOMIC_RELAXED);
             if (pos >= s0) break;
-            if (__atomic_load_n(&td->par_err, __ATOMIC_RELAXED) != NICS_OK) break;
+            if (__atomic_load_n(&td->par_err_slot[*ep], __ATOMIC_RELAXED) != NICS_OK) break;
             _uint_t k = td->pref_lv_rows[pos];
             int rc = nics_refactorize_real_row(ctx, ws, td->ax, k);
             if (rc != NICS_OK)
             {
                 int exp = NICS_OK;
-                if (__atomic_compare_exchange_n(&td->par_err, &exp, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                if (__atomic_compare_exchange_n(&td->par_err_slot[*ep], &exp, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
                     td->par_sing = ws->singular_row;
                 break;
             }
             __atomic_store_n(&ctx->par_row_done[k], dgen, __ATOMIC_RELEASE);
         }
         td_barrier(td, nth);
+        if (__atomic_load_n(&td->par_err_slot[*ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+        *ep ^= 1;
     }
     if (tid == 0) ctx->par_need_wait = 0;
 }
@@ -911,21 +914,25 @@ void nics_td_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws)
     int tid = ws->tid, nth = (int)td->n_act;
     _uint_t n = td->n, K = td->K, ld = td->ld;
     double *S = td->S;
+    int ep = 1;
 
     if (nics_ws_ensure(ws, n, 0) != NICS_OK)
     {
         int exp = NICS_OK;
-        __atomic_compare_exchange_n(&td->par_err, &exp, NICS_ERR_OOM, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-        return;
+        __atomic_compare_exchange_n(&td->par_err_slot[0], &exp, NICS_ERR_OOM, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     }
+    td_barrier(td, nth);
+    if (__atomic_load_n(&td->par_err_slot[0], __ATOMIC_ACQUIRE) != NICS_OK) return;
+
     if (ws->w_dirty) memset(ws->w_real, 0, (size_t)n * sizeof(_double_t));
     ws->w_dirty = 1;
     ws->flops = 0.0;
     ws->status = NICS_OK;
 
     /* Phase 1: Sparse prefix [0..s0) */
-    td_run_phase1_row_range(ctx, td, ws, nth);
-    if (__atomic_load_n(&td->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+    td_run_phase1_row_range(ctx, td, ws, nth, &ep);
+    if (__atomic_load_n(&td->par_err_slot[0], __ATOMIC_ACQUIRE) != NICS_OK ||
+        __atomic_load_n(&td->par_err_slot[1], __ATOMIC_ACQUIRE) != NICS_OK) return;
 
     /* Phase 2: Parallel L1d-resident Schur complement assembly S[r, 0..K) */
     if (tid == 0) __atomic_store_n(&td->tile_next, 0, __ATOMIC_RELAXED);
@@ -941,7 +948,6 @@ void nics_td_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws)
     }
     ws->w_dirty = 0;
     td_barrier(td, nth);
-    if (__atomic_load_n(&td->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
 
     /* Phase 3: Blocked partial-pivoted DGETRF on K x K dense matrix S
      *   - AVX-512F ZMM panel factorization with fused next-pivot search
@@ -961,13 +967,14 @@ void nics_td_worker_entry(NicsLUContext *ctx, NicsThreadWork *ws)
             if (rc != NICS_OK)
             {
                 td->par_sing = sr;
-                __atomic_store_n(&td->par_err, rc, __ATOMIC_RELEASE);
+                __atomic_store_n(&td->par_err_slot[ep], rc, __ATOMIC_RELEASE);
             }
             td->cur_k0 = k0; td->cur_k1 = k1;
             __atomic_store_n(&td->tile_next, k1, __ATOMIC_RELAXED);
         }
         td_barrier(td, nth);
-        if (__atomic_load_n(&td->par_err, __ATOMIC_ACQUIRE) != NICS_OK) return;
+        if (__atomic_load_n(&td->par_err_slot[ep], __ATOMIC_ACQUIRE) != NICS_OK) return;
+        ep ^= 1;
 
         if (k1 >= K) break;
 
@@ -1118,11 +1125,18 @@ int nics_td_factor(NicsLUContext *ctx, const _double_t *ax, int threads)
         td->bar_waiters = 0;
         td->tile_next = 0;
         td->par_err = NICS_OK;
+        td->par_err_slot[0] = NICS_OK;
+        td->par_err_slot[1] = NICS_OK;
         td->par_sing = 0;
         td->check_stab = 1;
 
         int rc = nics_parallel_dispatch(ctx, NICS_JOB_TAIL_DENSE);
         if (rc != NICS_OK) return rc;
+        if (td->par_err == NICS_OK)
+        {
+            if (td->par_err_slot[0] != NICS_OK) td->par_err = td->par_err_slot[0];
+            else if (td->par_err_slot[1] != NICS_OK) td->par_err = td->par_err_slot[1];
+        }
         if (td->par_err != NICS_OK)
         {
             ctx->stat[18] = (double)td->par_sing;
