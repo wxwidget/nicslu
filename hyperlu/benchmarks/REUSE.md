@@ -157,3 +157,27 @@ python3 eval_compare.py --title "ALL 51" \
     --hyperlu data/hyperlu_dev.csv,data/hyperlu_heldout.csv,data/hyperlu_blind.csv \
     --baselines baselines/klu_dev.csv,baselines/klu_heldout.csv,baselines/klu_blind.csv,baselines/cktso_dev.csv,baselines/cktso_heldout.csv,baselines/cktso_blind.csv
 ```
+
+---
+
+## 5. Wave 8–10A 全量 51 矩阵双轨复用实测（Track A vs Track B vs Live `CKTSO_T4`）
+
+在 `Wave 7` 增量引擎基础上，先后合入 **Wave 8A–8C**（FP32 AVX-512F 混合精度 MF/CMF + IR/GMRES(6)-IR、1-Wave 并行排序与 DOF 嵌套剖分）、**Wave 8D**（FP32 AVX-512F Tail-Dense `td32`）、**Wave 9**（全引擎 2-slot ping-pong 屏障、紧缩 Woodbury 病态电容护栏、Track B [`hyperlu_reuse_solve.c`](../hyperlu_reuse_solve.c) 零开销冷却/低秩快路径与 GMRES(12) 早停）以及 **Wave 10A**（无锁 Caller-is-`tid=0` 混合自旋-Futex 线程池 + 小/中矩阵 4T 解锁）。
+
+在相同 `T=4`、`steps=20`、`budget=1200 ms`、`tol=1e-9` 下对比同机实时运行的 `CKTSO_T4`（[`bench_reuse_dlopen.c`](bench_reuse_dlopen.c)，300/306 通过；`poisson3Db` / `mplate` 部分场景 45s 超时）：
+
+- **Track A（`reuse_hyperlu_w10a_trackA_51.csv`）**：**306/306（100%）OK**，`>=1e-8: 0`，`max_relres = 1.028e-09`；
+- **Track B（`reuse_hyperlu_w10a_trackB_51.csv`）**：**306/306（100%）OK**，`>=1e-8: 0`，`max_relres = 1.028e-09`。
+
+| 评测集 | 场景 (`n`) | Track A `vs CKTSO_T4` (`tot / stp`) | Track B `vs CKTSO_T4` (`tot / stp`) |
+| :--- | :--- | :---: | :---: |
+| **`all51`** | `pt1@0.2` (`51`) | **3.323x / 6.653x** | **3.249x / 5.959x** |
+| **`all51`** | `nnz32@0.2` (`51`) | **1.648x / 2.086x** | **1.540x / 1.825x** |
+| **`all51`** | `loc1` (`50`) | **1.660x / 2.065x** | **1.669x / 1.991x** |
+| **`all51`** | `loc5` (`50`) | **1.549x / 1.865x** | **1.425x / 1.554x** |
+| **`all51`** | `rand5` (`49`) | **1.385x / 1.443x** | **1.272x / 1.269x** |
+| **`all51`** | `full100` (`49`) | **1.414x / 1.500x** | **1.262x / 1.270x** |
+| **`all51`** | **`ALL` (`300`)** | **1.744x / 2.221x** | **1.641x / 1.958x** |
+| **`dev`** | **`ALL` (`126`)** | **1.626x / 1.955x** | **1.567x / 1.772x** |
+| **`circuit`** | **`ALL` (`126`)** | **1.638x / 1.688x** | **1.440x / 1.331x** |
+

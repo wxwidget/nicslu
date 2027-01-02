@@ -468,3 +468,35 @@
 
 > 注：本次同窗口实测宿主机较历史 Wave 5 日志（`task-5552.log`）负载更低（`W5_base vs CKTSO ANA=1.042x`，历史日志为 `0.78x`），因此应以**同窗口 `W5_base → W6`（`ANA=1.536x, E1=1.372x, E4=1.400x, SIM=1.014x`）**作为真实算法增益口径。
 
+
+---
+
+## Wave 7–10A 演进记录（混合精度、两阶段复用与无锁线程池）
+
+### E37. Wave 7–8C：双轨增量复用引擎与 FP32 AVX-512F 混合精度 MF/CMF（`72c91f3`、`3bd5db9`、`75d0d52`）
+- **位置**：[`hyperlu_inc.c`](hyperlu_inc.c)、[`hyperlu_mf_real.c`](hyperlu_mf_real.c)、[`hyperlu_mf_complex.c`](hyperlu_mf_complex.c)、[`hyperlu_nd.c`](hyperlu_nd.c)。
+- **改动**：
+  1. **Track A 增量局部更新引擎**（`hyperlu_inc.c`）：Sparse-Tree Middle-Woodbury、Cached-Column Woodbury、Exact L-DAG 并行 ET-CSR 脏桶重分解、4-Mode MF-Partial。
+  2. **混合精度 FP32 AVX-512F 实数/分离复数 MF + FP64 IR / GMRES(6)-IR**：在高算力密度超大 front 上用 FP32 ZMM `6×48` 核加速分解，并通过单次探针与无缝 FP64 回退保证 `relres < 1e-9`。
+  3. **1-Wave 并行排序与 DOF-Keyed 并行 ND**（`hyperlu_nd.c`）。
+
+### E38. Wave 8D：混合精度 FP32 AVX-512F Tail-Dense `td32`（`cac0b90`，[`hyperlu_tail_dense.c`](hyperlu_tail_dense.c), [`hyperlu_solve.c`](hyperlu_solve.c)）
+- **改动**：针对 `twotone` 等尾部 `K×K` 稠密 Schur 补（`K >= 1024`，占全阵 `98.5%` FLOPs）实现 `td32`：Phase 2 复用 `ws->w_real + s0` 作零分配 FP64 累加后转 FP32，Phase 3 采用 AVX-512F `6×48 SGEMM` / `STRSM` / 面板分解 / `SLASWP`（2-slot ping-pong 错误检查 + 单次 `td32_verify_probe` + FP64 回退），配合 `nics_td_solve_and_refine`（含 Woodbury 支持，对齐 `td32_ir_converged` 阈值 `1e-10 / 1e-9`）。在 `nics_td_solve_raw` 入口补充 `nics_ensure_solve_bufs(ctx)` 防止 `NicsLU_Factorize` 内探针空指针解引用。
+- **实测**（`twotone`）：`F1 1.48x`（`660.85 → 458.47 ms`）、`R1 1.53x`、`F4 1.47x`（`313.38 → 196.29 ms`）、`R4 1.41x`（`294.08 → 212.50 ms`，对 CKTSO `1.43x`），`res = 9.006e-12`。
+
+### E39. Wave 9：全引擎 2-Slot Ping-Pong 屏障、Woodbury 病态护栏与 Track B 成熟（`d08b29c`）
+- **位置**：[`hyperlu_mf_real.c`](hyperlu_mf_real.c)、[`hyperlu_mf_real_ext.c`](hyperlu_mf_real_ext.c)、[`hyperlu_mf_complex.c`](hyperlu_mf_complex.c)、[`hyperlu_tail_dense.c`](hyperlu_tail_dense.c)、[`hyperlu_inc.c`](hyperlu_inc.c)、[`hyperlu_reuse_solve.c`](hyperlu_reuse_solve.c)。
+- **改动**：
+  1. 消除 4 大并行引擎在共享 `par_error` 上的屏障后置竞态，全面替换为 `par_err_slot[2]` / `team_par_err[2][2]` + 线程局部 `ep ^= 1`，彻底根除 `ex11` 并发死锁（5/5 连跑 0 死锁）。
+  2. 收紧 `wb_lu_factor_real` / `wb_lu_factor_complex` 电容矩阵稳定性阈值至 `max_c <= 1e6`、`min_p / max_c >= 1e-6`、`min_p / max_p >= 1e-6`，修复 `ex11 nnz32@0.2` Track A 从 `1520.01 ms` 降至 **`162.11 ms`（9.4× 加速）**。
+  3. 完善 Track B [`NicsLU_ReuseSolve`](hyperlu_reuse_solve.c)：冷却期零开销快路径、低秩直达快路径、`b_prev` 门控外推、GMRES(12) 收敛率/耗时早停与 `4→8→16` 指数退避，以及静态主元回退校验。
+
+### E40. Wave 10A：无锁 Caller-is-`tid=0` 混合自旋-Futex 线程池与 4T 阈值下探（`621c37f`，[`hyperlu_internal.h`](hyperlu_internal.h), [`hyperlu_parallel.c`](hyperlu_parallel.c), [`hyperlu_et_csr.c`](hyperlu_et_csr.c), [`hyperlu_api.c`](hyperlu_api.c)）
+- **改动**：
+  1. 用缓存行对齐的无锁原子派发（`par_job_gen` / `par_done_cnt` / `par_done_gen_sig` + 8192/4096 步 `pause` 后 `futex` 休眠）替代 5 线程 `pthread_mutex + pthread_cond` 池，仅派生 `pool_size - 1` 个后台线程，调用线程直接执行 `tid == 0`，彻底消除 4 核超线程抢占与 ~150µs 唤醒延迟；屏障自旋阈值由 `512` 提至 `2048`。
+  2. 依托 ~2µs 派发延迟下探 4T 并行门槛：`min_fl = 1.0e6`、RMFE `min_fl = 1.0e7`、`is_refac && n < 600`、`nics_et_build` `n >= 2000` 及 `et_csr` 快捷入口 `n >= 2000 && nnz >= 35000 && stat[3] >= 5e5`。
+- **51 矩阵全量实测**（`bench_w10a_51.csv`，**51/51 OK，max_res=`9.267e-11`，ZERO_WARNINGS**）：
+  - **vs Wave 8D**：`An=0.990x | F1=1.004x | R1=0.998x |` **`F4=1.218x (41/51) | R4=1.192x (43/51) | Sol=1.125x (36/51)`**。
+  - **代表性矩阵（`W8d → W10a`）**：`ex33 F4=2.49x/R4=1.91x`、`young1c/2c/4c F4=2.34–2.38x/R4=1.97–2.15x`、`bcsstk14 F4=2.14x/R4=2.25x`、`circuit_1 F4=2.22x/R4=1.74x`、`onetone2 F4=1.81x/R4=1.68x`、`sherman3/5 R4=1.61–1.68x`、`nasasrb Sol=2.20x/R4=1.46x`、`wang3/4 Sol=2.05–2.09x`、`ex11 Sol=1.83x`、`bcsstk36 F4=1.45x`（vs CKTSO **6.19×**）。
+  - **vs CKTSO 基线（`n=46`）**：`An=1.839x (43/46) | F1=2.169x (43/46) | R1=1.792x (32/46) | F4=1.832x (40/46) | R4=1.529x (32/46) | Sol=1.338x (29/46)`。
+  - **51 矩阵双轨复用 vs Live `CKTSO_T4`（`n=300`）**：Track A **306/306 OK**，**`1.744x tot / 2.221x stp`**（`pt1@0.2` **`3.323x / 6.653x`**）；Track B **306/306 OK**，**`1.641x tot / 1.958x stp`**（`pt1@0.2` **`3.249x / 5.959x`**）。
